@@ -124,6 +124,10 @@ export function IssueDrawer({ issueId, statuses, projectId, onClose }: IssueDraw
   const [viewerAttachment, setViewerAttachment] = useState<Attachment | null>(null);
   const [editingDescription, setEditingDescription] = useState(false);
   const [descriptionDraft, setDescriptionDraft] = useState('');
+  // Only text the user typed is ever saved: a draft nobody touched must not
+  // overwrite a newer description written elsewhere (an agent, another tab).
+  const [descriptionTouched, setDescriptionTouched] = useState(false);
+  const [descriptionAsMarkdown, setDescriptionAsMarkdown] = useState(false);
   const [showAssigneePicker, setShowAssigneePicker] = useState(false);
   const [editingDueDate, setEditingDueDate] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
@@ -280,19 +284,12 @@ export function IssueDrawer({ issueId, statuses, projectId, onClose }: IssueDraw
     },
   });
 
-  // ── Auto-enter edit mode once issue data is available ──
-  useEffect(() => {
-    if (issue && !editingDescription) {
-      setDescriptionDraft(issue.description || '');
-      setEditingDescription(true);
-    }
-  }, [issue?.id]); // eslint-disable-line react-hooks/exhaustive-deps -- only on issue load
-
   // ── Unsaved description tracking ──
   const descriptionIsDirty = useRef(false);
   useEffect(() => {
-    descriptionIsDirty.current = editingDescription && descriptionDraft !== (issue?.description || '');
-  }, [editingDescription, descriptionDraft, issue?.description]);
+    descriptionIsDirty.current =
+      editingDescription && descriptionTouched && descriptionDraft !== (issue?.description || '');
+  }, [editingDescription, descriptionTouched, descriptionDraft, issue?.description]);
 
   // Browser beforeunload warning
   useEffect(() => {
@@ -377,43 +374,67 @@ export function IssueDrawer({ issueId, statuses, projectId, onClose }: IssueDraw
     setEditingTitle(false);
   }, [titleDraft, issue?.title, updateMutation]);
 
+  // Unsaved check helpers (simple functions, not useCallback, to avoid TDZ with Vite minifier)
+  const hasUnsavedDescription =
+    editingDescription && descriptionTouched && descriptionDraft !== (issue?.description || '');
+
   const handleDescriptionSave = useCallback(() => {
-    if (descriptionDraft !== (issue?.description || '')) {
+    if (hasUnsavedDescription) {
       updateMutation.mutate({ field: 'description', value: descriptionDraft });
     }
+    setDescriptionTouched(false);
     setEditingDescription(false);
-  }, [descriptionDraft, issue?.description, updateMutation]);
+  }, [hasUnsavedDescription, descriptionDraft, updateMutation]);
 
-  // ── Auto-save description after 3s of inactivity (Notion-style) ──
+  // ── Auto-save typed description after 3s of inactivity (Notion-style) ──
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
-    if (!editingDescription || !descriptionDraft || descriptionDraft === (issue?.description || '')) {
-      return;
-    }
+    if (!hasUnsavedDescription) return;
     if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
     autoSaveTimerRef.current = setTimeout(() => {
       updateMutation.mutate({ field: 'description', value: descriptionDraft });
+      // Saved: a later change made elsewhere is not overwritten until the
+      // user types again.
+      setDescriptionTouched(false);
     }, 3000);
     return () => {
       if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
     };
-  }, [descriptionDraft, editingDescription, issue?.description, updateMutation]);
+  }, [descriptionDraft, hasUnsavedDescription, updateMutation]);
 
-  // Unsaved check helpers (simple functions, not useCallback, to avoid TDZ with Vite minifier)
-  const hasUnsavedDescription = editingDescription && descriptionDraft !== (issue?.description || '');
+  function startDescriptionEdit() {
+    if (!issue || editingDescription) return;
+    setDescriptionDraft(issue.description || '');
+    setDescriptionAsMarkdown(!!issue.description?.trim() && !isHtmlDescription(issue.description));
+    setDescriptionTouched(false);
+    setEditingDescription(true);
+  }
+
+  // Stable identity: the rich editor receives it as its update handler.
+  const changeDescriptionDraft = useCallback((value: string) => {
+    setDescriptionDraft(value);
+    setDescriptionTouched(true);
+  }, []);
+
+  function cancelDescriptionEdit() {
+    setDescriptionTouched(false);
+    setEditingDescription(false);
+  }
 
   function handleDiscardAndClose() {
     setEditingDescription(false);
+    setDescriptionTouched(false);
     setDescriptionDraft('');
     setShowUnsavedModal(false);
     onClose();
   }
 
   function handleSaveAndClose() {
-    if (descriptionDraft !== (issue?.description || '')) {
+    if (hasUnsavedDescription) {
       updateMutation.mutate({ field: 'description', value: descriptionDraft });
     }
     setEditingDescription(false);
+    setDescriptionTouched(false);
     setShowUnsavedModal(false);
     onClose();
   }
@@ -807,18 +828,14 @@ export function IssueDrawer({ issueId, statuses, projectId, onClose }: IssueDraw
               <DescriptionView
                 description={issue.description}
                 editing={editingDescription}
+                editAsMarkdown={descriptionAsMarkdown}
                 draft={descriptionDraft}
                 hasUnsavedChanges={hasUnsavedDescription}
                 isSaving={updateMutation.isPending}
-                onStartEdit={() => {
-                  if (!editingDescription) {
-                    setDescriptionDraft(issue.description || '');
-                    setEditingDescription(true);
-                  }
-                }}
-                onDraftChange={setDescriptionDraft}
+                onStartEdit={startDescriptionEdit}
+                onDraftChange={changeDescriptionDraft}
                 onSave={handleDescriptionSave}
-                onCancel={() => setEditingDescription(false)}
+                onCancel={cancelDescriptionEdit}
                 t={t}
               />
 
@@ -1096,6 +1113,7 @@ function LoadingSkeleton() {
 interface DescriptionViewProps {
   description: string | null;
   editing: boolean;
+  editAsMarkdown: boolean;
   draft: string;
   hasUnsavedChanges: boolean;
   isSaving: boolean;
@@ -1106,7 +1124,17 @@ interface DescriptionViewProps {
   t: (key: string, vars?: Record<string, string | number>) => string;
 }
 
-function DescriptionView({ description, editing, draft, hasUnsavedChanges, isSaving, onStartEdit, onDraftChange, onSave, onCancel, t }: DescriptionViewProps) {
+/**
+ * A description is either rich HTML written in this editor, or Markdown /
+ * plain text (agents, the API, imports). Markdown is edited as Markdown: the
+ * rich editor cannot round-trip it (code blocks, nested lists and marks inside
+ * list items were lost, and the text was saved back as HTML).
+ */
+function isHtmlDescription(text: string | null): boolean {
+  return (text || '').trim().startsWith('<');
+}
+
+function DescriptionView({ description, editing, editAsMarkdown, draft, hasUnsavedChanges, isSaving, onStartEdit, onDraftChange, onSave, onCancel, t }: DescriptionViewProps) {
   if (editing) {
     return (
       <div>
@@ -1127,13 +1155,24 @@ function DescriptionView({ description, editing, draft, hasUnsavedChanges, isSav
           )}
         </label>
         <div className="rounded-lg bg-surface border border-border overflow-hidden">
-          <div className="min-h-[160px] issue-desc-prose">
-            <NotionEditor
-              initialContent={draft}
-              onChange={onDraftChange}
+          {editAsMarkdown ? (
+            <textarea
+              autoFocus
+              value={draft}
+              onChange={(e) => onDraftChange(e.target.value)}
               placeholder={t('issueDrawer.descriptionPlaceholder')}
+              rows={Math.min(30, Math.max(8, draft.split('\n').length + 1))}
+              className="block w-full min-h-[160px] resize-y bg-transparent p-3 font-mono text-[11px] leading-relaxed text-primary placeholder-muted outline-none"
             />
-          </div>
+          ) : (
+            <div className="min-h-[160px] issue-desc-prose">
+              <NotionEditor
+                initialContent={draft}
+                onChange={onDraftChange}
+                placeholder={t('issueDrawer.descriptionPlaceholder')}
+              />
+            </div>
+          )}
           <div className="flex items-center justify-between border-t border-border px-3 py-1.5">
             <div className="flex items-center gap-2">
               <button
@@ -1161,27 +1200,26 @@ function DescriptionView({ description, editing, draft, hasUnsavedChanges, isSav
       <label className="flex items-center gap-1.5 text-[10px] text-muted mb-1.5 uppercase tracking-wider font-medium">
         <FileText size={10} />
         {t('issueDrawer.description')}
-        <span className="text-[9px] text-muted/50 ml-1 normal-case tracking-normal">{t('issueDrawer.descriptionEdit')}</span>
+        <button
+          type="button"
+          onClick={onStartEdit}
+          className="text-[9px] text-muted/50 ml-1 normal-case tracking-normal hover:text-accent transition-colors"
+        >
+          {t('issueDrawer.descriptionEdit')}
+        </button>
       </label>
       {description ? (
         <div
           onDoubleClick={onStartEdit}
           className="rounded-lg bg-surface border border-border p-4 cursor-text hover:border-accent/30 transition-colors min-h-[80px]"
         >
-          {description.trim().startsWith('<') ? (
+          {isHtmlDescription(description) ? (
             <div
               className="issue-desc-prose prose prose-xs dark:prose-invert prose-headings:text-primary prose-p:text-secondary prose-li:text-secondary prose-a:text-accent prose-img:rounded-lg prose-img:border prose-img:border-border max-w-none text-[11px] leading-relaxed [&_img]:max-w-full [&_img]:my-2"
               dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(description, { ADD_DATA_URI_TAGS: ['img'], ADD_ATTR: ['target'], ALLOWED_URI_REGEXP: /^(?:(?:https?|data):)/i }) }}
             />
-          ) : /^#{1,3}\s|^\*\*|^- |^```|^\|/.test(description.trim()) ? (
-            <div className="issue-desc-prose"><MarkdownRenderer content={description} /></div>
           ) : (
-            <div className="issue-desc-prose">
-              <NotionEditor
-                initialContent={description}
-                editable={false}
-              />
-            </div>
+            <div className="issue-desc-prose [&_p]:whitespace-pre-line"><MarkdownRenderer content={description} /></div>
           )}
         </div>
       ) : (
