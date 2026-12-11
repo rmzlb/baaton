@@ -111,6 +111,7 @@ pub async fn chat_handler(
         body.messages
     };
 
+    let approved_write_quota = convert::approved_write_quota(&messages);
     let contents = convert::ui_messages_to_gemini_contents(&messages);
 
     let sse_stream = stream::build_stream(
@@ -120,6 +121,7 @@ pub async fn chat_handler(
         auth.display_name,
         body.project_ids,
         contents,
+        approved_write_quota,
         api_key,
     );
 

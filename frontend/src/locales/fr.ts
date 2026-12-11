@@ -2026,6 +2026,8 @@ En tant que [utilisateur], je veux [action] afin de [bénéfice].
   'aiChat.newChat': 'Nouveau chat',
   'aiChat.noConversations': 'Aucune conversation',
   'aiChat.deleteConversation': 'Supprimer la conversation',
+  'aiChat.resumeSection': 'Reprendre',
+  'aiChat.viewAllHistory': 'Historique ({{count}})',
   'aiChat.context': 'Contexte',
   'aiChat.skills': 'Compétences',
   'aiChat.model': 'Modèle',

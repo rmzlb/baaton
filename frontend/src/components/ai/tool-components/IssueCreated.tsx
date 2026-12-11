@@ -5,7 +5,7 @@ interface CreatedIssue {
   title: string;
   status?: string;
   priority?: string;
-  category?: string;
+  category?: string | string[];
   project_name?: string;
   url?: string;
 }
@@ -14,9 +14,20 @@ interface IssueCreatedProps {
   data: CreatedIssue | { issue?: CreatedIssue };
 }
 
+function formatCategory(category: string | string[] | undefined): string | null {
+  if (!category) return null;
+  if (Array.isArray(category)) {
+    const clean = category.map(c => c.trim()).filter(Boolean);
+    return clean.length > 0 ? clean.join(', ') : null;
+  }
+  const trimmed = category.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 export default function IssueCreated({ data }: IssueCreatedProps) {
   const safe = (data ?? {}) as { issue?: CreatedIssue } & CreatedIssue;
   const issue: CreatedIssue = safe.issue ?? safe;
+  const formattedCategory = formatCategory(issue.category);
 
   return (
     <div className="flex items-start gap-3 rounded-lg border border-emerald-500/30 bg-emerald-500/5 px-4 py-3">
@@ -32,7 +43,7 @@ export default function IssueCreated({ data }: IssueCreatedProps) {
         <div className="flex flex-wrap gap-x-4 gap-y-0.5 text-[10px] text-muted">
           {issue.status && <span>Status: <span className="text-secondary">{issue.status}</span></span>}
           {issue.priority && <span>Priority: <span className="text-secondary">{issue.priority}</span></span>}
-          {issue.category && <span>Category: <span className="text-secondary">{issue.category}</span></span>}
+          {formattedCategory && <span>Category: <span className="text-secondary">{formattedCategory}</span></span>}
           {issue.project_name && <span>Project: <span className="text-secondary">{issue.project_name}</span></span>}
         </div>
         {issue.url && (

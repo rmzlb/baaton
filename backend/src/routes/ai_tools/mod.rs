@@ -85,10 +85,31 @@ pub fn infer_issue_type(title: &str, description: Option<&str>) -> &'static str 
 /// The frontend renders an approval form using the tool's input args;
 /// the user's decision is sent back as addToolOutput on the next turn.
 pub fn is_client_interactive(tool_name: &str) -> bool {
-    matches!(
-        tool_name,
-        "propose_issue" | "propose_update_issue" | "propose_bulk_update" | "propose_comment"
-    )
+    write_tool_for_proposal(tool_name).is_some()
+}
+
+/// Maps a client-interactive `propose_*` tool to the write-mutation tool
+/// whose execution it authorizes once approved by the user in the UI.
+pub fn write_tool_for_proposal(propose_tool: &str) -> Option<&'static str> {
+    match propose_tool {
+        "propose_issue" => Some("create_issue"),
+        "propose_update_issue" => Some("update_issue"),
+        "propose_bulk_update" => Some("bulk_update_issues"),
+        "propose_comment" => Some("add_comment"),
+        _ => None,
+    }
+}
+
+/// Maps a proposal-gated write-mutation tool back to the `propose_*` tool
+/// that must be explicitly approved by the user before execution.
+pub fn proposal_tool_for_write(write_tool: &str) -> Option<&'static str> {
+    match write_tool {
+        "create_issue" => Some("propose_issue"),
+        "update_issue" => Some("propose_update_issue"),
+        "bulk_update_issues" => Some("propose_bulk_update"),
+        "add_comment" => Some("propose_comment"),
+        _ => None,
+    }
 }
 
 // ─── Tool Definitions (Gemini JSON Schema) ────────────────────────────────────

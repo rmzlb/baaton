@@ -2026,6 +2026,8 @@ As a [user], I want to [action] so that [benefit].
   'aiChat.newChat': 'New Chat',
   'aiChat.noConversations': 'No conversations yet',
   'aiChat.deleteConversation': 'Delete conversation',
+  'aiChat.resumeSection': 'Resume',
+  'aiChat.viewAllHistory': 'History ({{count}})',
   'aiChat.context': 'Context',
   'aiChat.skills': 'Skills',
   'aiChat.model': 'Model',

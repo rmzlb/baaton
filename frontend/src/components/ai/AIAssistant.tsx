@@ -9,7 +9,7 @@ import { useRef, useEffect, useCallback, useState, useMemo, memo } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Sparkles, Trash2, Bot, Copy, Check, RefreshCw, ThumbsUp, ThumbsDown,
-  Plus, MessageSquare, PanelRightClose, AlertCircle,
+  Plus, MessageSquare, PanelRightClose, AlertCircle, History,
   LayoutDashboard, Inbox, PlusCircle, CalendarDays, FileText, TrendingUp,
 } from 'lucide-react';
 import { useAuth } from '@clerk/clerk-react';
@@ -17,6 +17,18 @@ import { useChat } from '@ai-sdk/react';
 import { DefaultChatTransport } from 'ai';
 import type { UIMessage } from 'ai';
 import { shouldAutoContinueAfterApproval } from '@/lib/ai-continue';
+import {
+  createSessionId,
+  formatRelativeAge,
+  isSessionIdle,
+  loadStoredSessions,
+  readTabActiveSessionId,
+  resolveInitialActiveSessionId,
+  saveStoredSessions,
+  upsertActiveSession,
+  writeTabActiveSessionId,
+  type StoredChatSession,
+} from '@/lib/ai-session';
 import { useUIStore } from '@/stores/ui';
 import { useNotificationStore } from '@/stores/notifications';
 import { useApi } from '@/hooks/useApi';
@@ -98,66 +110,10 @@ function isToolPart(part: { type: string }): boolean {
 
 // ─── Session persistence ───────────────────────
 
-interface StoredSession {
-  schema_version: 2;
-  id: string;
-  title: string;
-  messages: UIMessage[];
-  createdAt: number;
-  updatedAt: number;
-}
-
 const STORAGE_KEY = 'baaton-ai-panel-sessions';
+const TAB_ACTIVE_KEY = 'baaton-ai-panel-active-session';
+const CLEARED_FLAG_KEY = 'baaton-ai-sessions-cleared';
 const MAX_SESSIONS = 30;
-const SCHEMA_VERSION = 2;
-
-function loadSessions(): StoredSession[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed) || parsed.length === 0) return [];
-    if (parsed[0]?.schema_version !== SCHEMA_VERSION) {
-      console.warn('[Baaton AI] Session format outdated, clearing.');
-      localStorage.removeItem(STORAGE_KEY);
-      sessionStorage.setItem('baaton-ai-sessions-cleared', '1');
-      return [];
-    }
-    return parsed;
-  } catch { return []; }
-}
-
-function stripHeavyParts(msg: UIMessage): UIMessage {
-  return {
-    ...msg,
-    parts: msg.parts.map(part => {
-      if (!part.type.startsWith('tool-')) return part;
-      const toolPart = part as any;
-      if (!toolPart.output) return toolPart;
-      return {
-        ...toolPart,
-        output: {
-          result: toolPart.output.result,
-          summary: toolPart.output.summary,
-          component: toolPart.output.component,
-          approved: toolPart.output.approved,
-          finalValues: toolPart.output.finalValues,
-        },
-      };
-    }),
-  };
-}
-
-function saveSessions(ss: StoredSession[]) {
-  try {
-    const trimmed = ss.slice(0, MAX_SESSIONS).map(s => ({
-      ...s,
-      schema_version: SCHEMA_VERSION as 2,
-      messages: s.messages.slice(-80).map(stripHeavyParts),
-    }));
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(trimmed));
-  } catch { /* quota */ }
-}
 
 function extractTitle(msgs: UIMessage[]): string {
   const firstUser = msgs.find(m => m.role === 'user');
@@ -166,19 +122,12 @@ function extractTitle(msgs: UIMessage[]): string {
   return ((text as any)?.text ?? 'New Chat').slice(0, 40);
 }
 
-const uid = () => `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-
-function makeSession(): StoredSession {
-  const now = Date.now();
-  return { schema_version: SCHEMA_VERSION as 2, id: uid(), title: '', messages: [], createdAt: now, updatedAt: now };
-}
-
 // ─── Session list item ─────────────────────────
 
 const SessionItem = memo(function SessionItem({
   s, active, onSelect, onDelete,
 }: {
-  s: StoredSession;
+  s: StoredChatSession;
   active: boolean;
   onSelect: () => void;
   onDelete: () => void;
@@ -196,9 +145,12 @@ const SessionItem = memo(function SessionItem({
     >
       <MessageSquare size={12} className="shrink-0 text-muted/60" />
       <span className="flex-1 text-[11px] truncate">{s.title || t('aiChat.newChat')}</span>
+      <span className="shrink-0 text-[10px] text-muted/60 group-hover:hidden">
+        {formatRelativeAge(s.updatedAt)}
+      </span>
       <button
         onClick={e => { e.stopPropagation(); onDelete(); }}
-        className="shrink-0 rounded p-0.5 text-transparent group-hover:text-muted hover:!text-red-400 transition-colors"
+        className="shrink-0 rounded p-0.5 hidden group-hover:inline-flex text-muted hover:!text-red-400 transition-colors"
       >
         <Trash2 size={10} />
       </button>
@@ -283,9 +235,22 @@ interface EmptyStateProps {
   projectCount: number;
   canSend: boolean;
   onSend: (text: string) => void;
+  recentSessions: StoredChatSession[];
+  totalSessions: number;
+  onSelectSession: (id: string) => void;
+  onOpenHistory: () => void;
 }
 
-function EmptyState({ skillCount, projectCount, canSend, onSend }: EmptyStateProps) {
+function EmptyState({
+  skillCount,
+  projectCount,
+  canSend,
+  onSend,
+  recentSessions,
+  totalSessions,
+  onSelectSession,
+  onOpenHistory,
+}: EmptyStateProps) {
   const { t } = useTranslation();
   const greeting = getTimeGreeting(t);
 
@@ -369,6 +334,47 @@ function EmptyState({ skillCount, projectCount, canSend, onSend }: EmptyStatePro
         })}
       </div>
 
+      {/* Resume recent conversations (1-click access, HelmAI Hi parity) */}
+      {recentSessions.length > 0 && (
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between px-0.5">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-muted flex items-center gap-1.5">
+              <History size={11} aria-hidden="true" />
+              {t('aiChat.resumeSection', { defaultValue: 'Reprendre' })}
+            </span>
+            {totalSessions > recentSessions.length && (
+              <button
+                type="button"
+                onClick={onOpenHistory}
+                className="text-[10px] text-muted hover:text-primary transition-colors"
+              >
+                {t('aiChat.viewAllHistory', {
+                  count: totalSessions,
+                  defaultValue: `Historique (${totalSessions})`,
+                })}
+              </button>
+            )}
+          </div>
+          <div className="space-y-1">
+            {recentSessions.map(session => (
+              <button
+                key={session.id}
+                type="button"
+                onClick={() => onSelectSession(session.id)}
+                className="w-full flex items-center justify-between gap-2 rounded-lg border border-border bg-surface/60 px-2.5 py-2 text-left hover:border-amber-500/40 hover:bg-surface-hover transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/30"
+              >
+                <span className="min-w-0 flex-1 truncate text-xs text-primary">
+                  {session.title || t('aiChat.newChat')}
+                </span>
+                <span className="shrink-0 text-[10px] text-muted">
+                  {formatRelativeAge(session.updatedAt)}
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Footer hint */}
       <p className="text-center text-[10px] text-muted/70">
         Ou tape une demande en langage naturel
@@ -387,8 +393,15 @@ export function AIAssistant() {
   const toggleAiPanel = useUIStore(s => s.toggleAiPanel);
 
   const [sessionsView, setSessionsView] = useState(false);
-  const [sessions, setSessions] = useState<StoredSession[]>(loadSessions);
-  const [activeId, setActiveId] = useState<string | null>(() => loadSessions()[0]?.id ?? null);
+  const [sessions, setSessions] = useState<StoredChatSession[]>(() =>
+    loadStoredSessions(STORAGE_KEY, CLEARED_FLAG_KEY),
+  );
+  // Fresh browser launch / new tab / >= 30 min idle starts on a clean draft
+  // session ID (kept out of localStorage until the first message is sent).
+  const [activeId, setActiveId] = useState<string>(() => {
+    const loaded = loadStoredSessions(STORAGE_KEY, CLEARED_FLAG_KEY);
+    return resolveInitialActiveSessionId(loaded, readTabActiveSessionId(TAB_ACTIVE_KEY));
+  });
 
   const addNotification = useNotificationStore(s => s.addNotification);
   const apiClient = useApi();
@@ -424,7 +437,7 @@ export function AIAssistant() {
     messages, sendMessage, status, stop, regenerate,
     setMessages, addToolOutput, error,
   } = useChat({
-    id: activeId ?? 'default',
+    id: activeId,
     transport,
     messages: initialMessages,
     // Only auto-continue after the user approves a propose_* tool. The default
@@ -471,6 +484,13 @@ export function AIAssistant() {
   messagesRef.current = messages;
   const activeIdRef = useRef(activeId);
   activeIdRef.current = activeId;
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
+  const isStreamingRef = useRef(isStreaming);
+  isStreamingRef.current = isStreaming;
+  const lastInteractionRef = useRef<number>(
+    sessions.find(s => s.id === activeId)?.updatedAt ?? Date.now(),
+  );
 
   // ── Sync session title to localStorage when streaming ends ──
   const prevStatusRef = useRef(status);
@@ -484,43 +504,66 @@ export function AIAssistant() {
     const sid = activeIdRef.current;
     if (!msgs.length || !sid) return;
 
+    const now = Date.now();
+    lastInteractionRef.current = now;
     setSessions(prev => {
-      const updated = prev.map(s => {
-        if (s.id !== sid) return s;
-        const firstUser = msgs.find(m => m.role === 'user');
-        const userText = firstUser ? getTextFromMessage(firstUser) : '';
-        const title = s.title || userText.slice(0, 40) || t('aiChat.newChat');
-        return { ...s, title, updatedAt: Date.now() };
-      });
-      saveSessions(updated);
+      const firstUser = msgs.find(m => m.role === 'user');
+      const userText = firstUser ? getTextFromMessage(firstUser) : '';
+      const fallback = userText.slice(0, 40) || t('aiChat.newChat');
+      const updated = upsertActiveSession(prev, sid, msgs, fallback, now);
+      saveStoredSessions(STORAGE_KEY, updated, MAX_SESSIONS);
       return updated;
     });
   }, [status, t]);
 
-  // ── Persist messages to localStorage ──
+  // ── Persist non-empty messages to localStorage ──
   useEffect(() => {
-    if (!activeId || messages.length === 0) return;
+    if (messages.length === 0) return;
+    const now = Date.now();
+    writeTabActiveSessionId(TAB_ACTIVE_KEY, activeId);
     setSessions(prev => {
-      const updated = prev.map(s =>
-        s.id === activeId
-          ? {
-              ...s,
-              messages,
-              title: s.title || extractTitle(messages),
-              updatedAt: Date.now(),
-              schema_version: SCHEMA_VERSION as 2,
-            }
-          : s
-      );
-      saveSessions(updated);
+      const updated = upsertActiveSession(prev, activeId, messages, extractTitle(messages), now);
+      saveStoredSessions(STORAGE_KEY, updated, MAX_SESSIONS);
       return updated;
     });
   }, [messages, activeId]);
 
+  // ── Auto-start fresh conversation after >= 30 min idle on panel reopen or tab return ──
+  const resetIfIdle = useCallback(() => {
+    if (isStreamingRef.current) return;
+    const current = sessionsRef.current.find(s => s.id === activeIdRef.current);
+    if (!current) return;
+    if (isSessionIdle(lastInteractionRef.current)) {
+      writeTabActiveSessionId(TAB_ACTIVE_KEY, null);
+      lastInteractionRef.current = Date.now();
+      setActiveId(createSessionId());
+      setSessionsView(false);
+    }
+  }, []);
+
+  const prevPanelOpenRef = useRef(aiPanelOpen);
+  useEffect(() => {
+    const wasOpen = prevPanelOpenRef.current;
+    prevPanelOpenRef.current = aiPanelOpen;
+    if (aiPanelOpen && !wasOpen) {
+      resetIfIdle();
+    }
+  }, [aiPanelOpen, resetIfIdle]);
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        resetIfIdle();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, [resetIfIdle]);
+
   // ── One-time toast after old sessions cleared ──
   useEffect(() => {
-    if (sessionStorage.getItem('baaton-ai-sessions-cleared') === '1') {
-      sessionStorage.removeItem('baaton-ai-sessions-cleared');
+    if (sessionStorage.getItem(CLEARED_FLAG_KEY) === '1') {
+      sessionStorage.removeItem(CLEARED_FLAG_KEY);
       addNotification({
         type: 'info',
         title: 'Sessions IA archivées',
@@ -546,59 +589,40 @@ export function AIAssistant() {
   // ── Session management ──
 
   const handleNewSession = useCallback(() => {
-    const s = makeSession();
-    setSessions(prev => {
-      const updated = [s, ...prev];
-      saveSessions(updated);
-      return updated;
-    });
-    setActiveId(s.id);
-    setMessages([]);
+    writeTabActiveSessionId(TAB_ACTIVE_KEY, null);
+    lastInteractionRef.current = Date.now();
+    setActiveId(createSessionId());
     setSessionsView(false);
-  }, [setMessages]);
+  }, []);
 
   const handleSwitchSession = useCallback((id: string) => {
+    writeTabActiveSessionId(TAB_ACTIVE_KEY, id);
+    lastInteractionRef.current = Date.now();
     setActiveId(id);
-    const session = sessions.find(s => s.id === id);
-    setMessages(session?.messages ?? []);
     setSessionsView(false);
-  }, [sessions, setMessages]);
+  }, []);
 
   const handleDeleteSession = useCallback((id: string) => {
     setSessions(prev => {
       const updated = prev.filter(s => s.id !== id);
-      saveSessions(updated);
+      saveStoredSessions(STORAGE_KEY, updated, MAX_SESSIONS);
       return updated;
     });
-    if (activeId === id) {
-      const remaining = sessions.filter(s => s.id !== id);
-      if (remaining.length > 0) {
-        setActiveId(remaining[0].id);
-      } else {
-        setActiveId(null);
-      }
-      setMessages([]);
+    if (activeIdRef.current === id) {
+      writeTabActiveSessionId(TAB_ACTIVE_KEY, null);
+      lastInteractionRef.current = Date.now();
+      setActiveId(createSessionId());
     }
-  }, [activeId, sessions, setMessages]);
+  }, []);
 
   // ── Send ──
 
   const handleSend = useCallback(async (text: string) => {
     const msg = text.trim();
     if (!msg || isStreaming) return;
-
-    if (!activeId) {
-      const s = makeSession();
-      setSessions(prev => {
-        const updated = [s, ...prev];
-        saveSessions(updated);
-        return updated;
-      });
-      setActiveId(s.id);
-    }
-
+    lastInteractionRef.current = Date.now();
     await sendMessage({ text: msg });
-  }, [isStreaming, activeId, sendMessage]);
+  }, [isStreaming, sendMessage]);
 
   const handleRegenerate = useCallback(() => {
     if (isStreaming || !messages.length) return;
@@ -728,6 +752,10 @@ export function AIAssistant() {
                   projectCount={projects.length}
                   canSend={canSend}
                   onSend={handleSend}
+                  recentSessions={sessions.slice(0, 3)}
+                  totalSessions={sessions.length}
+                  onSelectSession={handleSwitchSession}
+                  onOpenHistory={() => setSessionsView(true)}
                 />
               ) : (
                 <>

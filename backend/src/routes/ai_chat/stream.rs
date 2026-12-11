@@ -2,6 +2,7 @@ use axum::response::sse::Event;
 use serde_json::{json, Value};
 use sqlx::types::Json;
 use sqlx::PgPool;
+use std::collections::HashMap;
 use std::convert::Infallible;
 
 use super::types::UIMessageChunk;
@@ -297,6 +298,7 @@ pub fn build_stream(
     user_display_name: Option<String>,
     project_ids: Vec<String>,
     mut contents: Vec<Value>,
+    mut remaining_write_quota: HashMap<&'static str, usize>,
     api_key: String,
 ) -> impl futures::Stream<Item = Result<Event, Infallible>> {
     async_stream::stream! {
@@ -304,8 +306,21 @@ pub fn build_stream(
         let system_prompt = build_system_prompt(&context);
 
         let tool_defs = crate::routes::ai_tools::get_tool_definitions();
+        // Server-side approval gate (layer 1): only declare proposal-backed
+        // write tools to Gemini when the immediately preceding client action
+        // explicitly approved their matching `propose_*` card. On every normal
+        // user prompt, `remaining_write_quota` is empty so Gemini physically
+        // cannot bypass `propose_*` to mutate the database.
         let function_declarations: Vec<Value> = tool_defs
             .iter()
+            .filter(|t| {
+                crate::routes::ai_tools::proposal_tool_for_write(&t.name).is_none()
+                    || remaining_write_quota
+                        .get(t.name.as_str())
+                        .copied()
+                        .unwrap_or(0)
+                        > 0
+            })
             .map(|t| {
                 json!({
                     "name": t.name,
@@ -571,6 +586,48 @@ pub fn build_stream(
                         // Surface every call, then leave the loop below.
                         hit_client_interactive = true;
                         continue;
+                    }
+
+                    // Server-side approval gate (layer 2): even if the model
+                    // emits a write tool name not declared (or exceeds the
+                    // number of approved proposals in a batch), refuse before
+                    // touching the database and steer it back to `propose_*`.
+                    if let Some(required_propose) =
+                        crate::routes::ai_tools::proposal_tool_for_write(&tool_name)
+                    {
+                        if let Some(count) = remaining_write_quota
+                            .get_mut(tool_name.as_str())
+                            .filter(|n| **n > 0)
+                        {
+                            *count -= 1;
+                        } else {
+                            tracing::warn!(
+                                target: "baaton.ai.agent",
+                                user_id = %user_id,
+                                tool = %tool_name,
+                                required_propose = %required_propose,
+                                "blocked unapproved write tool call"
+                            );
+                            let blocked_msg = format!(
+                                "Refused: '{}' requires explicit user approval via '{}' in the immediately preceding turn. Call '{}' instead so the user can review and confirm.",
+                                tool_name, required_propose, required_propose
+                            );
+                            yield sse_chunk(&UIMessageChunk::ToolOutputAvailable {
+                                tool_call_id,
+                                output: json!({
+                                    "result": blocked_msg,
+                                    "blocked": true,
+                                    "summary": format!("Approval required via {}", required_propose),
+                                }),
+                            });
+                            function_responses.push(json!({
+                                "functionResponse": {
+                                    "name": tool_name,
+                                    "response": { "error": blocked_msg }
+                                }
+                            }));
+                            continue;
+                        }
                     }
 
                     tracing::info!(

@@ -1,6 +1,90 @@
+use std::collections::HashMap;
+
 use serde_json::{json, Value};
 
 use super::types::UIMessage;
+use crate::routes::ai_tools::{proposal_tool_for_write, write_tool_for_proposal};
+
+/// Extract the tool name from either AI SDK static (`type: "tool-<name>"`)
+/// or dynamic (`type: "dynamic-tool", toolName: "<name>"`) tool parts.
+fn tool_part_name(part: &Value) -> Option<&str> {
+    let part_type = part.get("type").and_then(|t| t.as_str())?;
+    if let Some(name) = part_type.strip_prefix("tool-") {
+        if !name.is_empty() {
+            return Some(name);
+        }
+    } else if part_type == "dynamic-tool" {
+        if let Some(name) = part.get("toolName").and_then(|n| n.as_str()) {
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
+fn is_part_output_available(part: &Value) -> bool {
+    part.get("state").and_then(|v| v.as_str()) == Some("output-available")
+}
+
+fn is_part_approved(part: &Value) -> bool {
+    part.pointer("/output/approved").and_then(|v| v.as_bool()) == Some(true)
+}
+
+/// Compute the exact write-mutation quota authorized by the client's
+/// immediately preceding approval action.
+///
+/// A proposal-backed write tool (`create_issue`, `update_issue`,
+/// `bulk_update_issues`, `add_comment`) is authorized ONLY when:
+/// 1. The last message in the conversation is an `assistant` message (i.e.
+///    the client just called `addToolOutput` and triggered auto-continue — NOT
+///    when the user sent a fresh `user` message), AND
+/// 2. That last assistant message contains `propose_*` tool part(s) with
+///    `state == "output-available"` and `output.approved == true`, AND
+/// 3. The matching write tool has not already been executed for that approval
+///    (`approved_count > executed_count` — prevents double creation on replay).
+///
+/// Returns an empty map on every normal user prompt so Gemini never even sees
+/// unapproved write tools in its `functionDeclarations`.
+pub fn approved_write_quota(messages: &[UIMessage]) -> HashMap<&'static str, usize> {
+    let Some(last) = messages.last() else {
+        return HashMap::new();
+    };
+    if last.role != "assistant" {
+        return HashMap::new();
+    }
+
+    let mut approved: HashMap<&'static str, usize> = HashMap::new();
+    let mut executed: HashMap<&'static str, usize> = HashMap::new();
+
+    for part in &last.parts {
+        let Some(tool_name) = tool_part_name(part) else {
+            continue;
+        };
+        if !is_part_output_available(part) {
+            continue;
+        }
+        if let Some(write_tool) = write_tool_for_proposal(tool_name) {
+            if is_part_approved(part) {
+                *approved.entry(write_tool).or_insert(0) += 1;
+            }
+        } else if let Some(propose_tool) = proposal_tool_for_write(tool_name) {
+            if let Some(write_tool) = write_tool_for_proposal(propose_tool) {
+                *executed.entry(write_tool).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut quota = HashMap::new();
+    for (write_tool, approved_count) in approved {
+        let already_ran = executed.get(write_tool).copied().unwrap_or(0);
+        let remaining = approved_count.saturating_sub(already_ran);
+        if remaining > 0 {
+            quota.insert(write_tool, remaining);
+        }
+    }
+    quota
+}
 
 /// Number of most-recent UIMessages whose tool outputs are kept verbatim.
 /// Older tool outputs are replaced with a compact elision marker to keep
@@ -64,6 +148,27 @@ fn build_raw_contents(messages: &[UIMessage]) -> Vec<Value> {
             _ => "user",
         };
         let should_elide_tool_output = idx < keep_from;
+        // Only proposals sitting on the trailing assistant message (when the
+        // client just submitted approval via `addToolOutput` with no newer user
+        // turn after it) are live. Earlier proposals belong to past turns and
+        // must never be re-executed when a new user message arrives.
+        let is_active_approval_turn = idx + 1 == total && msg.role == "assistant";
+
+        let completed_writes_in_msg: HashMap<&'static str, usize> = {
+            let mut counts = HashMap::new();
+            for p in &msg.parts {
+                if is_part_output_available(p) {
+                    if let Some(name) = tool_part_name(p) {
+                        if let Some(propose_name) = proposal_tool_for_write(name) {
+                            if let Some(write_name) = write_tool_for_proposal(propose_name) {
+                                *counts.entry(write_name).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            counts
+        };
 
         let mut model_parts: Vec<Value> = Vec::new();
         let mut function_responses: Vec<Value> = Vec::new();
@@ -80,8 +185,7 @@ fn build_raw_contents(messages: &[UIMessage]) -> Vec<Value> {
                         model_parts.push(json!({ "text": text }));
                     }
                 }
-            } else if part_type.starts_with("tool-") {
-                let tool_name = part_type.trim_start_matches("tool-");
+            } else if let Some(tool_name) = tool_part_name(part) {
                 let input = part.get("input").cloned().unwrap_or(json!({}));
                 let state = part
                     .get("state")
@@ -120,7 +224,56 @@ fn build_raw_contents(messages: &[UIMessage]) -> Vec<Value> {
                 //   400 "Please ensure that function call turn comes
                 //        immediately after a user turn or after a function
                 //        response turn."
-                let response_payload = if state == "output-available" {
+                let response_payload = if let Some(write_tool) = write_tool_for_proposal(tool_name)
+                {
+                    let already_executed = completed_writes_in_msg
+                        .get(write_tool)
+                        .copied()
+                        .unwrap_or(0)
+                        > 0;
+
+                    if state == "output-available" {
+                        let output = part.get("output").cloned().unwrap_or(json!({}));
+                        let approved = output.get("approved").and_then(|v| v.as_bool());
+
+                        if is_active_approval_turn && approved == Some(true) && !already_executed {
+                            // Live approval continuation: forward exact finalValues verbatim.
+                            let output_str =
+                                serde_json::to_string(&output).unwrap_or_default();
+                            json!({ "result": output_str })
+                        } else if already_executed {
+                            json!({
+                                "result": format!(
+                                    "[historical {} was already executed via {} in an earlier turn — do not run it again]",
+                                    tool_name, write_tool
+                                )
+                            })
+                        } else if approved == Some(false) {
+                            json!({
+                                "result": format!(
+                                    "[{} was cancelled by the user — do not execute {}]",
+                                    tool_name, write_tool
+                                )
+                            })
+                        } else {
+                            // Stale proposal sitting before a newer user message: neuter so
+                            // the model focuses strictly on the user's new request.
+                            json!({
+                                "result": format!(
+                                    "[superseded {} from an earlier turn — user moved on to a new message. Do NOT execute {} or re-propose it unless the user explicitly asks again.]",
+                                    tool_name, write_tool
+                                )
+                            })
+                        }
+                    } else {
+                        json!({
+                            "result": format!(
+                                "[expired {} from an earlier turn — user did not approve before moving on. Do NOT execute {} or re-propose it.]",
+                                tool_name, write_tool
+                            )
+                        })
+                    }
+                } else if state == "output-available" {
                     let output = part.get("output").cloned().unwrap_or(json!({}));
                     if should_elide_tool_output {
                         elide_output(tool_name, &output)
@@ -464,5 +617,200 @@ mod tests {
     #[test]
     fn empty_input_yields_empty_output() {
         assert!(ui_messages_to_gemini_contents(&[]).is_empty());
+    }
+
+    // ── Server-side write approval gate ──────────────────────────────────────
+
+    fn proposal_tool(name: &str, state: &str, output: Value) -> Value {
+        json!({
+            "type": format!("tool-{name}"),
+            "toolCallId": format!("call_{name}"),
+            "state": state,
+            "input": { "project_id": "HLM", "title": "ADJJ API" },
+            "output": output,
+        })
+    }
+
+    #[test]
+    fn yacine_repro_stale_proposals_followed_by_new_user_message_block_all_writes() {
+        // Prod incident 2026-12-11 (HLM-297 / HLM-298): old session reopened
+        // with two earlier proposals (ADJJ & ABDA), then user sent a brand new
+        // DPEC Libération request. Zero write tools may be authorized, and both
+        // earlier proposals must be neutered in Gemini contents.
+        let messages = vec![
+            msg("user", vec![text("crée les tickets ADJJ et ABDA")]),
+            msg(
+                "assistant",
+                vec![
+                    proposal_tool(
+                        "propose_issue",
+                        "output-available",
+                        json!({ "approved": true, "finalValues": { "title": "ADJJ" } }),
+                    ),
+                    proposal_tool("propose_issue", "input-available", json!({})),
+                ],
+            ),
+            msg(
+                "user",
+                vec![text("dans le menu DPEC du site liberation : le suivi n'est pas cohérent")],
+            ),
+        ];
+
+        assert!(
+            approved_write_quota(&messages).is_empty(),
+            "a new user message must NEVER authorize write mutations from earlier proposals"
+        );
+
+        let contents = ui_messages_to_gemini_contents(&messages);
+        assert_gemini_valid(&contents);
+        let merged_user_parts = contents[2]["parts"].as_array().unwrap();
+        let fr0 = merged_user_parts[0]["functionResponse"]["response"]["result"]
+            .as_str()
+            .unwrap();
+        let fr1 = merged_user_parts[1]["functionResponse"]["response"]["result"]
+            .as_str()
+            .unwrap();
+        assert!(fr0.contains("superseded"), "got: {fr0}");
+        assert!(fr1.contains("expired"), "got: {fr1}");
+        assert!(merged_user_parts[2]["text"].as_str().unwrap().contains("DPEC"));
+    }
+
+    #[test]
+    fn approved_single_proposal_on_last_assistant_turn_grants_exact_quota() {
+        let messages = vec![
+            msg("user", vec![text("crée le ticket DPEC")]),
+            msg(
+                "assistant",
+                vec![proposal_tool(
+                    "propose_issue",
+                    "output-available",
+                    json!({
+                        "approved": true,
+                        "finalValues": { "project_id": "HLM", "title": "DPEC Libération" }
+                    }),
+                )],
+            ),
+        ];
+
+        let quota = approved_write_quota(&messages);
+        assert_eq!(quota.len(), 1);
+        assert_eq!(quota.get("create_issue"), Some(&1));
+
+        // Live approval must forward finalValues verbatim to Gemini.
+        let contents = ui_messages_to_gemini_contents(&messages);
+        assert_gemini_valid(&contents);
+        let fr = contents[2]["parts"][0]["functionResponse"]["response"]["result"]
+            .as_str()
+            .unwrap();
+        assert!(fr.contains("DPEC Libération"), "got: {fr}");
+    }
+
+    #[test]
+    fn batch_partial_approval_grants_quota_only_for_approved_items() {
+        let messages = vec![
+            msg("user", vec![text("crée 2 tickets")]),
+            msg(
+                "assistant",
+                vec![
+                    proposal_tool(
+                        "propose_issue",
+                        "output-available",
+                        json!({ "approved": true, "finalValues": { "title": "A" } }),
+                    ),
+                    proposal_tool(
+                        "propose_issue",
+                        "output-available",
+                        json!({ "approved": false }),
+                    ),
+                ],
+            ),
+        ];
+
+        let quota = approved_write_quota(&messages);
+        assert_eq!(quota.get("create_issue"), Some(&1));
+    }
+
+    #[test]
+    fn cancelled_and_pending_proposals_grant_zero_quota() {
+        let cancelled = vec![
+            msg("user", vec![text("crée")]),
+            msg(
+                "assistant",
+                vec![proposal_tool(
+                    "propose_issue",
+                    "output-available",
+                    json!({ "approved": false }),
+                )],
+            ),
+        ];
+        assert!(approved_write_quota(&cancelled).is_empty());
+
+        let pending = vec![
+            msg("user", vec![text("crée")]),
+            msg(
+                "assistant",
+                vec![proposal_tool("propose_issue", "input-available", json!({}))],
+            ),
+        ];
+        assert!(approved_write_quota(&pending).is_empty());
+    }
+
+    #[test]
+    fn already_executed_proposal_grants_zero_quota_on_replay() {
+        let messages = vec![
+            msg("user", vec![text("crée")]),
+            msg(
+                "assistant",
+                vec![
+                    proposal_tool(
+                        "propose_issue",
+                        "output-available",
+                        json!({ "approved": true, "finalValues": { "title": "A" } }),
+                    ),
+                    tool("create_issue", "output-available"),
+                ],
+            ),
+        ];
+
+        assert!(
+            approved_write_quota(&messages).is_empty(),
+            "replay after create_issue already completed must have zero remaining quota"
+        );
+    }
+
+    #[test]
+    fn all_four_proposal_write_pairs_and_dynamic_tools_map_independently() {
+        let messages = vec![
+            msg("user", vec![text("multi")]),
+            msg(
+                "assistant",
+                vec![
+                    proposal_tool(
+                        "propose_update_issue",
+                        "output-available",
+                        json!({ "approved": true }),
+                    ),
+                    proposal_tool(
+                        "propose_bulk_update",
+                        "output-available",
+                        json!({ "approved": true }),
+                    ),
+                    json!({
+                        "type": "dynamic-tool",
+                        "toolName": "propose_comment",
+                        "toolCallId": "call_dyn_comment",
+                        "state": "output-available",
+                        "input": { "issue_id": "HLM-1", "content": "ok" },
+                        "output": { "approved": true }
+                    }),
+                ],
+            ),
+        ];
+
+        let quota = approved_write_quota(&messages);
+        assert_eq!(quota.get("create_issue"), None);
+        assert_eq!(quota.get("update_issue"), Some(&1));
+        assert_eq!(quota.get("bulk_update_issues"), Some(&1));
+        assert_eq!(quota.get("add_comment"), Some(&1));
     }
 }

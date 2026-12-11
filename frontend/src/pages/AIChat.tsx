@@ -16,8 +16,20 @@ import { DefaultChatTransport } from 'ai';
 import type { UIMessage } from 'ai';
 import { shouldAutoContinueAfterApproval } from '@/lib/ai-continue';
 import {
+  createSessionId,
+  formatRelativeAge,
+  isSessionIdle,
+  loadStoredSessions,
+  readTabActiveSessionId,
+  resolveInitialActiveSessionId,
+  saveStoredSessions,
+  upsertActiveSession,
+  writeTabActiveSessionId,
+  type StoredChatSession,
+} from '@/lib/ai-session';
+import {
   Bot, Copy, Check, RefreshCw, ThumbsUp, ThumbsDown, Plus, Trash2,
-  MessageSquare, PanelLeftClose, PanelLeft, AlertCircle, Sparkles,
+  MessageSquare, PanelLeftClose, PanelLeft, AlertCircle, Sparkles, History,
   LayoutDashboard, Inbox, PlusCircle, CalendarDays, FileText, TrendingUp,
 } from 'lucide-react';
 import { useTranslation } from '@/hooks/useTranslation';
@@ -69,87 +81,18 @@ function isToolPart(part: { type: string }): boolean {
   return part.type.startsWith('tool-') || part.type === 'dynamic-tool';
 }
 
-// ─── Types ────────────────────────────────────────────────────────────────────
-
-interface StoredConversation {
-  schema_version: 2;
-  id: string;
-  title: string;
-  messages: UIMessage[];
-  createdAt: number;
-  updatedAt: number;
-}
-
 // ─── Persistence ──────────────────────────────────────────────────────────────
 
 const STORAGE_KEY = 'baaton-ai-chats';
+const TAB_ACTIVE_KEY = 'baaton-ai-chats-active-session';
+const CLEARED_FLAG_KEY = 'baaton-ai-chats-cleared';
 const MAX_CONVOS = 50;
-const SCHEMA_VERSION = 2;
-
-function loadConvos(): StoredConversation[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed) || parsed.length === 0) return [];
-    if (parsed[0]?.schema_version !== SCHEMA_VERSION) {
-      console.warn('[Baaton AI] Chat format outdated, clearing.');
-      localStorage.removeItem(STORAGE_KEY);
-      sessionStorage.setItem('baaton-ai-chats-cleared', '1');
-      return [];
-    }
-    return parsed;
-  } catch {
-    return [];
-  }
-}
-
-function stripHeavyParts(msg: UIMessage): UIMessage {
-  return {
-    ...msg,
-    parts: msg.parts.map(part => {
-      if (!part.type.startsWith('tool-')) return part;
-      const toolPart = part as any;
-      if (!toolPart.output) return toolPart;
-      return {
-        ...toolPart,
-        output: {
-          result: toolPart.output.result,
-          summary: toolPart.output.summary,
-          component: toolPart.output.component,
-          approved: toolPart.output.approved,
-          finalValues: toolPart.output.finalValues,
-        },
-      };
-    }),
-  };
-}
-
-function saveConvos(cs: StoredConversation[]) {
-  try {
-    const trimmed = cs.slice(0, MAX_CONVOS).map(c => ({
-      ...c,
-      schema_version: SCHEMA_VERSION as const,
-      messages: c.messages.slice(-80).map(stripHeavyParts),
-    }));
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(trimmed));
-  } catch {
-    // quota exceeded
-  }
-}
 
 function extractTitle(msgs: UIMessage[]): string {
   const firstUser = msgs.find(m => m.role === 'user');
   if (!firstUser) return 'New Chat';
   const text = firstUser.parts.find(p => p.type === 'text');
   return ((text as any)?.text ?? 'New Chat').slice(0, 50);
-}
-
-const uid = () => `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-
-function makeConvo(): StoredConversation {
-  const now = Date.now();
-  return { schema_version: SCHEMA_VERSION, id: uid(), title: '', messages: [], createdAt: now, updatedAt: now };
 }
 
 // ─── Static suggestions ───────────────────────────────────────────────────────
@@ -169,7 +112,7 @@ function useChatSuggestions() {
 const ConvoItem = memo(function ConvoItem({
   c, active, onSelect, onDelete,
 }: {
-  c: StoredConversation;
+  c: StoredChatSession;
   active: boolean;
   onSelect: () => void;
   onDelete: () => void;
@@ -187,9 +130,12 @@ const ConvoItem = memo(function ConvoItem({
     >
       <MessageSquare size={13} className="shrink-0 text-muted/60" />
       <span className="flex-1 text-xs truncate">{c.title || t('aiChat.newChat')}</span>
+      <span className="shrink-0 text-[10px] text-muted/60 group-hover:hidden">
+        {formatRelativeAge(c.updatedAt)}
+      </span>
       <button
         onClick={e => { e.stopPropagation(); onDelete(); }}
-        className="shrink-0 rounded p-0.5 text-transparent group-hover:text-muted hover:!text-red-400 transition-colors"
+        className="shrink-0 rounded p-0.5 hidden group-hover:inline-flex text-muted hover:!text-red-400 transition-colors"
       >
         <Trash2 size={11} />
       </button>
@@ -268,10 +214,14 @@ function ChatEmptyState({
   projectCount,
   canSend,
   onSend,
+  recentConvos,
+  onSelectConvo,
 }: {
   projectCount: number;
   canSend: boolean;
   onSend: (text: string) => void;
+  recentConvos: StoredChatSession[];
+  onSelectConvo: (id: string) => void;
 }) {
   const { t } = useTranslation();
   const greeting = getTimeGreeting(t);
@@ -320,6 +270,32 @@ function ChatEmptyState({
         })}
       </div>
 
+      {recentConvos.length > 0 && (
+        <div className="space-y-2">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-muted flex items-center gap-1.5 px-0.5">
+            <History size={12} aria-hidden="true" />
+            {t('aiChat.resumeSection', { defaultValue: 'Reprendre' })}
+          </span>
+          <div className="space-y-1.5">
+            {recentConvos.map(convo => (
+              <button
+                key={convo.id}
+                type="button"
+                onClick={() => onSelectConvo(convo.id)}
+                className="w-full flex items-center justify-between gap-3 rounded-xl border border-border bg-surface/60 px-3.5 py-2.5 text-left hover:border-amber-500/40 hover:bg-surface-hover transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/30"
+              >
+                <span className="min-w-0 flex-1 truncate text-xs sm:text-sm text-primary">
+                  {convo.title || t('aiChat.newChat')}
+                </span>
+                <span className="shrink-0 text-[11px] text-muted">
+                  {formatRelativeAge(convo.updatedAt)}
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       <p className="text-center text-[12px] text-[--color-muted]/70">
         Ou tape une demande en langage naturel ci-dessous
       </p>
@@ -345,10 +321,15 @@ export default function AIChat() {
   });
 
   // ── Conversation sidebar state ──
-  const [convos, setConvos] = useState<StoredConversation[]>(loadConvos);
-  const [activeId, setActiveId] = useState<string | null>(
-    () => loadConvos()[0]?.id ?? null,
+  const [convos, setConvos] = useState<StoredChatSession[]>(() =>
+    loadStoredSessions(STORAGE_KEY, CLEARED_FLAG_KEY),
   );
+  // Fresh tab / >= 30 min idle starts on a clean draft session ID (kept out of
+  // localStorage until the user sends a message; prior chats remain in sidebar).
+  const [activeId, setActiveId] = useState<string>(() => {
+    const loaded = loadStoredSessions(STORAGE_KEY, CLEARED_FLAG_KEY);
+    return resolveInitialActiveSessionId(loaded, readTabActiveSessionId(TAB_ACTIVE_KEY));
+  });
   // Sidebar starts closed on mobile (< md) so the chat is the first thing visible.
   // Open by default on tablet/desktop. Reads window once to avoid hydration mismatch.
   const [sidebarOpen, setSidebarOpen] = useState(() => {
@@ -377,9 +358,9 @@ export default function AIChat() {
 
   const {
     messages, sendMessage, status, stop, regenerate,
-    setMessages, addToolOutput, error,
+    addToolOutput, error,
   } = useChat({
-    id: activeId ?? 'default',
+    id: activeId,
     transport,
     messages: initialMessages,
     // See lib/ai-continue.ts: only auto-resend after a propose_* approval,
@@ -401,6 +382,13 @@ export default function AIChat() {
   messagesRef.current = messages;
   const activeIdRef = useRef(activeId);
   activeIdRef.current = activeId;
+  const convosRef = useRef(convos);
+  convosRef.current = convos;
+  const isStreamingRef = useRef(isStreaming);
+  isStreamingRef.current = isStreaming;
+  const lastInteractionRef = useRef<number>(
+    convos.find(c => c.id === activeId)?.updatedAt ?? Date.now(),
+  );
 
   // ── Sync session title to localStorage when streaming ends ──
   const prevStatusRef = useRef(status);
@@ -414,43 +402,49 @@ export default function AIChat() {
     const cid = activeIdRef.current;
     if (!msgs.length || !cid) return;
 
+    const now = Date.now();
+    lastInteractionRef.current = now;
     setConvos(prev => {
-      const updated = prev.map(c => {
-        if (c.id !== cid) return c;
-        const firstUser = msgs.find(m => m.role === 'user');
-        const userText = firstUser ? getTextFromMessage(firstUser) : '';
-        const title = c.title || userText.slice(0, 50) || t('aiChat.newChat');
-        return { ...c, title, updatedAt: Date.now() };
-      });
-      saveConvos(updated);
+      const firstUser = msgs.find(m => m.role === 'user');
+      const userText = firstUser ? getTextFromMessage(firstUser) : '';
+      const fallback = userText.slice(0, 50) || t('aiChat.newChat');
+      const updated = upsertActiveSession(prev, cid, msgs, fallback, now);
+      saveStoredSessions(STORAGE_KEY, updated, MAX_CONVOS);
       return updated;
     });
   }, [status, t]);
 
-  // ── Persist messages to localStorage ──
+  // ── Persist non-empty messages to localStorage ──
   useEffect(() => {
-    if (!activeId || messages.length === 0) return;
+    if (messages.length === 0) return;
+    const now = Date.now();
+    writeTabActiveSessionId(TAB_ACTIVE_KEY, activeId);
     setConvos(prev => {
-      const updated = prev.map(c =>
-        c.id === activeId
-          ? {
-              ...c,
-              messages,
-              title: c.title || extractTitle(messages),
-              updatedAt: Date.now(),
-              schema_version: SCHEMA_VERSION as const,
-            }
-          : c
-      );
-      saveConvos(updated);
+      const updated = upsertActiveSession(prev, activeId, messages, extractTitle(messages), now);
+      saveStoredSessions(STORAGE_KEY, updated, MAX_CONVOS);
       return updated;
     });
   }, [messages, activeId]);
 
+  // ── Auto-start fresh conversation after >= 30 min idle when returning to tab ──
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== 'visible' || isStreamingRef.current) return;
+      const current = convosRef.current.find(c => c.id === activeIdRef.current);
+      if (current && isSessionIdle(lastInteractionRef.current)) {
+        writeTabActiveSessionId(TAB_ACTIVE_KEY, null);
+        lastInteractionRef.current = Date.now();
+        setActiveId(createSessionId());
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
+
   // ── One-time toast after old chats cleared ──
   useEffect(() => {
-    if (sessionStorage.getItem('baaton-ai-chats-cleared') === '1') {
-      sessionStorage.removeItem('baaton-ai-chats-cleared');
+    if (sessionStorage.getItem(CLEARED_FLAG_KEY) === '1') {
+      sessionStorage.removeItem(CLEARED_FLAG_KEY);
       addNotification({
         type: 'info',
         title: 'Conversations IA archivées',
@@ -462,54 +456,35 @@ export default function AIChat() {
   // ── Handlers ──
 
   const handleNewChat = useCallback(() => {
-    const c = makeConvo();
-    setConvos(prev => {
-      const updated = [c, ...prev];
-      saveConvos(updated);
-      return updated;
-    });
-    setActiveId(c.id);
-    setMessages([]);
-  }, [setMessages]);
+    writeTabActiveSessionId(TAB_ACTIVE_KEY, null);
+    lastInteractionRef.current = Date.now();
+    setActiveId(createSessionId());
+  }, []);
 
   const handleSwitchConvo = useCallback((id: string) => {
+    writeTabActiveSessionId(TAB_ACTIVE_KEY, id);
+    lastInteractionRef.current = Date.now();
     setActiveId(id);
-    const convo = convos.find(c => c.id === id);
-    setMessages(convo?.messages ?? []);
-  }, [convos, setMessages]);
+  }, []);
 
   const handleDeleteConvo = useCallback((id: string) => {
     setConvos(prev => {
       const updated = prev.filter(c => c.id !== id);
-      saveConvos(updated);
+      saveStoredSessions(STORAGE_KEY, updated, MAX_CONVOS);
       return updated;
     });
-    if (activeId === id) {
-      const remaining = convos.filter(c => c.id !== id);
-      if (remaining.length > 0) {
-        setActiveId(remaining[0].id);
-      } else {
-        setActiveId(null);
-      }
-      setMessages([]);
+    if (activeIdRef.current === id) {
+      writeTabActiveSessionId(TAB_ACTIVE_KEY, null);
+      lastInteractionRef.current = Date.now();
+      setActiveId(createSessionId());
     }
-  }, [activeId, convos, setMessages]);
+  }, []);
 
   const handleSend = useCallback(async (text: string) => {
     if (!text.trim() || isStreaming) return;
-
-    if (!activeId) {
-      const c = makeConvo();
-      setConvos(prev => {
-        const updated = [c, ...prev];
-        saveConvos(updated);
-        return updated;
-      });
-      setActiveId(c.id);
-    }
-
+    lastInteractionRef.current = Date.now();
     await sendMessage({ text: text.trim() });
-  }, [activeId, isStreaming, sendMessage]);
+  }, [isStreaming, sendMessage]);
 
   const handleRegenerate = useCallback(() => {
     if (isStreaming || !messages.length) return;
@@ -635,6 +610,8 @@ export default function AIChat() {
                 projectCount={projects.length}
                 canSend={canSend}
                 onSend={handleSend}
+                recentConvos={convos.slice(0, 3)}
+                onSelectConvo={handleSwitchConvo}
               />
             ) : (
               /* Message list */

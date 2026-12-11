@@ -72,15 +72,20 @@ export function shouldAutoContinueAfterApproval({
   );
   if (interactiveParts.length === 0) return false;
 
-  // All interactive tools must have been approved (output available AND
-  // output.approved === true). Cancelled proposals (approved: false) should
-  // NOT trigger auto-continue — no mutation to run.
-  const allInteractiveApproved = interactiveParts.every((p) => {
-    if ((p as { state?: string }).state !== 'output-available') return false;
+  // All interactive tools in the turn must be decided (`output-available`),
+  // and at least one must have `output.approved === true` (supports partial
+  // batch selection where some items are approved and others cancelled).
+  // All-cancelled proposals must NOT trigger auto-continue.
+  const allDecided = interactiveParts.every(
+    (p) => (p as { state?: string }).state === 'output-available',
+  );
+  if (!allDecided) return false;
+
+  const anyApproved = interactiveParts.some((p) => {
     const output = (p as { output?: { approved?: boolean } }).output;
     return output?.approved === true;
   });
-  if (!allInteractiveApproved) return false;
+  if (!anyApproved) return false;
 
   // LOOP GUARD: if any write-mutation tool already has output, the
   // continuation already ran (create_issue was executed). Don't fire again.
