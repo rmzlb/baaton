@@ -61,7 +61,7 @@ ed25519-dalek = { version = "2", features = ["pkcs8"] }
 
 # AWS S3 (uploads bucket)
 aws-config = { version = "1", features = ["behavior-version-latest"] }
-aws-sdk-s3 = { version = "1", features = ["behavior-version-latest"] }
+aws-sdk-s3 = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "http-1x", "rt-tokio", "sigv4a"] }
 aws-credential-types = "1"
 
 [profile.release]
