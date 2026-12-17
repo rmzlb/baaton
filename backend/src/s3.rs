@@ -67,20 +67,26 @@ impl S3State {
         }))
     }
 
-    /// Upload bytes to the uploads bucket.
+    /// Upload bytes to the uploads bucket with an optional `Content-Disposition`
+    /// header (e.g. `attachment` for `text/html` so browsers download instead of executing).
     pub async fn put_object(
         &self,
         key: &str,
         bytes: Vec<u8>,
         content_type: &str,
+        content_disposition: Option<&str>,
     ) -> anyhow::Result<()> {
-        self.client
+        let mut req = self
+            .client
             .put_object()
             .bucket(&self.uploads_bucket)
             .key(key)
             .content_type(content_type)
-            .body(ByteStream::from(bytes))
-            .send()
+            .body(ByteStream::from(bytes));
+        if let Some(disp) = content_disposition {
+            req = req.content_disposition(disp);
+        }
+        req.send()
             .await
             .map_err(|e| anyhow::anyhow!("S3 PutObject failed: {}", e))?;
         Ok(())

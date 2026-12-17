@@ -19,7 +19,7 @@ Supabase Postgres with RLS; Clerk JWT carries `org_id`. Frontend `@clerk/clerk-r
 Dark-first, Inter + JetBrains Mono, Pixel Tanuki mascot.
 
 ## AI chat (in-app agent)
-Backend routes AI use Gemini via `GEMINI_API_KEY`. Model selection is centralised in **`backend/src/ai_models.rs`** — one edit to bump everything.
+`/ai/chat` (`ai_chat/stream.rs`) runs **sovereign Qwen 4** (`OPEN_NATIVE_ENABLED`, `OPEN_NATIVE_URL`, `OPEN_NATIVE_AUTH_TOKEN`, `OPEN_NATIVE_MODEL`, default `assistant-tools`) as primary engine when configured, with automatic per-step fallback to Gemini (`GEMINI_API_KEY`, default `gemini-3.7-flash`) on busy GPU, non-image PDF, or >40k-char history. Other AI routes use Gemini. Model selection is centralised in **`backend/src/ai_models.rs`** — one edit to bump everything.
 
 | Tier | Default | Env override | Used by |
 |---|---|---|---|

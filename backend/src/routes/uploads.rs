@@ -36,6 +36,7 @@ const ALLOWED_MIME: &[&str] = &[
     "text/plain",
     "text/csv",
     "text/markdown",
+    "text/html",
     "application/json",
     "application/msword",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -58,6 +59,7 @@ fn ext_for(content_type: &str, filename: Option<&str>) -> String {
         "text/plain" => "txt",
         "text/csv" => "csv",
         "text/markdown" => "md",
+        "text/html" => "html",
         "application/json" => "json",
         "application/msword" => "doc",
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
@@ -169,13 +171,36 @@ pub async fn upload(
     let key = format!("{}/{}.{}", scope, id, ext);
     let size = bytes.len();
 
-    s3.put_object(&key, bytes, &content_type).await.map_err(|e| {
-        tracing::error!(key = %key, error = %e, "uploads.s3_put.failed");
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": "Storage failed"})),
-        )
-    })?;
+    // Force download for active document types (`text/html`) so an uploaded
+    // mockup or snippet can never execute inline in a browser tab.
+    let disposition = if content_type == "text/html" {
+        let safe_name: String = body
+            .filename
+            .as_deref()
+            .unwrap_or("attachment.html")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            .take(100)
+            .collect();
+        let name = if safe_name.is_empty() {
+            format!("{}.html", id)
+        } else {
+            safe_name
+        };
+        Some(format!("attachment; filename=\"{}\"", name))
+    } else {
+        None
+    };
+
+    s3.put_object(&key, bytes, &content_type, disposition.as_deref())
+        .await
+        .map_err(|e| {
+            tracing::error!(key = %key, error = %e, "uploads.s3_put.failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "Storage failed"})),
+            )
+        })?;
 
     let presigned = s3.presign_get(&key).await.map_err(|e| {
         tracing::error!(key = %key, error = %e, "uploads.presign.failed");

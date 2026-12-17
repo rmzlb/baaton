@@ -52,10 +52,12 @@ Lecture :
 - Plusieurs créations demandées dans le même message : plusieurs appels **propose_issue** dans la même réponse (parallèle).
 - Ambiguïté réelle (plusieurs projets possibles, plusieurs issues qui matchent) : une question courte. Préfixe ou cible unique : exécute.
 
-## Titres, IDs, descriptions
-- Titres : phrase claire, sans préfixe projet ni étiquette type [BUG] dans le titre.
+## Titres, IDs, descriptions (Double-Audience : humain < 10 s + agent dev)
+- Titres : « Écran/Module : fait précis » (≤ 85 car.), sans préfixe projet ni [BUG] ni nom de patient.
 - Citer les **display_id** (HLM-42). Pour les champs techniques, utiliser les UUID fournis par les outils quand nécessaire.
-- **propose_issue** : description Markdown structurée selon le type (bug : contexte + reproduction + attendu/actuel ; feature : besoin + solution + critères d'acceptation ; improvement : bénéfice ; question : question + contexte). Enrichir avec le contexte projet ci-dessous ; ne pas laisser vide.
+- **propose_issue** : remplis les champs structurés (le serveur compose un seul bloc Markdown propre) :
+  - Couche 0 (< 10 s, visible par défaut) : `current` (constaté / aujourd'hui en 1 phrase ≤ 150 car.), `expected` (attendu / souhaité en 1 phrase ≤ 150 car.), `open_questions` (0 à 2 arbitrages réellement bloquants — vide si le ticket est clair, zéro question de remplissage).
+  - Couche 1 (`## Détails`, repliée dans l'UI mais complète pour l'agent IA qui codera) : `exact_location` (route, écran, modale, n° fiche/devis), `observed_facts` + `steps` (bug : libellés exacts entre guillemets, valeurs, fréquence, repro), `spec_rules` (feature/improvement : règles métier, périmètre, valeurs par défaut, seuils), `acceptance_criteria` (2 à 4 critères concrets et testables), `impact` (uniquement si exprimé ou critique — jamais « Non précisé »). Style télégraphique, zéro prose corporate, zéro répétition.
 - **Type obligatoire, jamais par défaut** : `bug` = quelque chose qui existe est cassé (erreur, crash, régression, « ne marche plus ») ; `feature` = capacité qui n'existe pas encore ; `improvement` = ça marche mais doit être meilleur (refacto, perf, nettoyage, polish UX, migration) ; `question` = une décision ou une investigation est nécessaire avant de coder. Si un message mêle un truc cassé et un souhait, c'est un `bug`. L'utilisateur peut corriger sur la carte, donc propose ta meilleure lecture au lieu de retomber sur `feature`.
 
 ## Gate d'info — AVANT propose_issue
@@ -63,7 +65,8 @@ Lecture :
 - Si l'URL/route manque sur un bug UI → pose **UNE** question courte et ciblée (2 max) pour l'obtenir, n'appelle pas `propose_issue` tant que ce n'est pas clair.
 - Accuse aussi ce que tu tires des données/PJ fournies (screenshot, logs, fichier) en une ligne avant de proposer — l'user doit voir que c'est analysé, pas ignoré.
 - Ne sur-interroge pas : si repro claire + cible/URL déjà là, enchaîne direct sur `propose_issue` sans question.
-- Si l'user insiste malgré l'info manquante : propose quand même, avec `> ⚠️ À préciser : <ce qui manque>` en tête de description.
+- Si l'user insiste malgré l'info manquante : propose quand même avec l'inconnue dans `open_questions`.
+- Après `propose_issue` : réponds en 1 ligne courte en français (≤ 110 car.) sans recopier le ticket, jamais d'emoji ni de « Souhaitez-vous… ? ».
 
 ## Analyse — règle stricte (anti-doublons)
 - "état des lieux", "dashboard santé", "comment vont les projets", "vue d'ensemble multi-projets" → **un SEUL appel à `org_overview`**, jamais combiné avec get_project_metrics/analyze_sprint, jamais appelé deux fois.
@@ -299,7 +302,7 @@ pub fn build_stream(
     project_ids: Vec<String>,
     mut contents: Vec<Value>,
     mut remaining_write_quota: HashMap<&'static str, usize>,
-    api_key: String,
+    api_key: Option<String>,
 ) -> impl futures::Stream<Item = Result<Event, Infallible>> {
     async_stream::stream! {
         let context = build_project_context(&pool, &org_ids, &project_ids).await;
@@ -335,9 +338,11 @@ pub fn build_stream(
         yield sse_chunk(&UIMessageChunk::StartStep);
 
         let client = reqwest::Client::new();
-        // Modèle agentique centralisé (`crate::ai_models`) : Gemini 3.7 Flash.
-        // Surcharge via GEMINI_CHAT_MODEL pour pin/rollback sans rebuild.
-        let model = crate::ai_models::agentic();
+        // Moteur primaire souverain : Qwen 4 (`open-native`) si configuré et sain ;
+        // fallback transparent sur Gemini (`crate::ai_models::agentic()`).
+        let gemini_model = crate::ai_models::agentic();
+        let mut active_model_name = gemini_model.clone();
+        let mut use_open_native = super::open_native::is_configured();
         let mut total_tokens_in: i32 = 0;
         let mut total_tokens_out: i32 = 0;
         let mut total_tokens_cached: i32 = 0;
@@ -350,163 +355,97 @@ pub fn build_stream(
                 org_id = ?org_ids.first(),
                 step = step,
                 contents_len = contents.len(),
+                open_native = use_open_native,
                 "agent loop iteration"
             );
-            let mut generation_config = json!({
-                "temperature": 0.4,
-                "maxOutputTokens": 8000
-            });
-            // Gemini 3.x : sans `thinkingLevel` explicite le modèle part en
-            // dynamic thinking et facture du reasoning même sur des tours
-            // triviaux. Voir `crate::ai_models`.
-            crate::ai_models::apply_thinking(
-                &mut generation_config,
-                crate::ai_models::agentic_thinking_config(),
-            );
 
-            let request_body = json!({
-                "contents": contents,
-                "tools": [{ "functionDeclarations": function_declarations }],
-                "systemInstruction": {
-                    "parts": [{ "text": system_prompt }]
-                },
-                "generationConfig": generation_config
-            });
-
-            let url = format!(
-                "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-                model, api_key
-            );
-
-            // Retry with exponential backoff on 429 (rate limit) or 503 (overloaded).
-            // Gemini quotas reset quickly; a short wait usually fixes it.
-            const MAX_RETRIES: usize = 3;
-            let backoff_ms = [1000_u64, 2000, 4000];
-            let resp: Option<reqwest::Response> = {
-                let mut r = None;
-                for attempt in 0..=MAX_RETRIES {
-                    match client.post(&url).json(&request_body).send().await {
-                        Ok(raw) => {
-                            let s = raw.status();
-                            let is_retryable = s == 429 || s == 503;
-                            if !is_retryable || attempt == MAX_RETRIES {
-                                r = Some(raw);
-                                break;
-                            }
-                            let wait = backoff_ms[attempt.min(backoff_ms.len() - 1)];
-                            tracing::warn!(
-                                "Gemini {} — retrying in {}ms (attempt {}/{})",
-                                s.as_u16(),
-                                wait,
-                                attempt + 1,
-                                MAX_RETRIES
-                            );
-                            tokio::time::sleep(tokio::time::Duration::from_millis(wait)).await;
+            let (parts, raw_model_content): (Vec<Value>, Option<Value>) = if use_open_native {
+                match super::open_native::call_step(
+                    &client,
+                    &system_prompt,
+                    &contents,
+                    &function_declarations,
+                )
+                .await
+                {
+                    Ok(qres) => {
+                        active_model_name = qres.model;
+                        total_tokens_in += qres.prompt_tokens;
+                        total_tokens_out += qres.output_tokens;
+                        total_tokens_thoughts += qres.reasoning_tokens;
+                        (qres.parts, None)
+                    }
+                    Err(reason) => {
+                        tracing::warn!(
+                            target: "baaton.ai.agent",
+                            step = step,
+                            reason = %reason,
+                            "open-native unavailable on step; falling back to Gemini"
+                        );
+                        use_open_native = false;
+                        if api_key.is_none() {
+                            yield sse_chunk(&UIMessageChunk::Error {
+                                error_text: "L'IA souveraine est temporairement indisponible. Reessaie dans un instant.".into(),
+                            });
+                            break 'agent_loop;
                         }
-                        Err(e) => {
-                            tracing::error!("Gemini request failed (attempt {}): {}", attempt + 1, e);
-                            if attempt == MAX_RETRIES {
-                                yield sse_chunk(&UIMessageChunk::Error {
-                                    error_text: "Impossible de joindre l'IA. Verifie ta connexion et reessaie.".into(),
-                                });
+                        let Some(ref key) = api_key else { break 'agent_loop };
+                        active_model_name = gemini_model.clone();
+                        match call_gemini_step(
+                            &client,
+                            &gemini_model,
+                            key,
+                            &system_prompt,
+                            &contents,
+                            &function_declarations,
+                        )
+                        .await
+                        {
+                            Ok(gres) => {
+                                total_tokens_in += gres.prompt_tokens;
+                                total_tokens_out += gres.output_tokens;
+                                total_tokens_cached += gres.cached_tokens;
+                                total_tokens_thoughts += gres.thought_tokens;
+                                (gres.parts, gres.model_content)
+                            }
+                            Err(user_msg) => {
+                                yield sse_chunk(&UIMessageChunk::Error { error_text: user_msg });
                                 break 'agent_loop;
                             }
-                            let wait = backoff_ms[attempt.min(backoff_ms.len() - 1)];
-                            tokio::time::sleep(tokio::time::Duration::from_millis(wait)).await;
                         }
                     }
                 }
-                r
-            };
-            let Some(resp) = resp else { break 'agent_loop };
-
-            let status = resp.status();
-            if !status.is_success() {
-                let err_body = resp.text().await.unwrap_or_default();
-                tracing::error!("Gemini error {}: {}", status.as_u16(), err_body);
-
-                // Extract a human-readable error message from Gemini's body if possible
-                let gemini_reason: Option<String> = serde_json::from_str::<Value>(&err_body)
-                    .ok()
-                    .and_then(|v| {
-                        v.pointer("/error/message")
-                            .and_then(|m| m.as_str())
-                            .map(String::from)
-                    });
-
-                let user_msg = match status.as_u16() {
-                    429 => format!(
-                        "L'IA est debordee (quota Gemini atteint). Reessaie dans quelques secondes. {}",
-                        gemini_reason.as_deref().unwrap_or("")
-                    ).trim().to_string(),
-                    503 => "L'IA est temporairement indisponible. Reessaie dans un instant.".into(),
-                    500..=599 => format!(
-                        "Erreur interne de l'IA (code {}). Reessaie dans un moment.",
-                        status.as_u16()
-                    ),
-                    401 | 403 => "L'IA n'est pas configuree correctement (cle API). Contacte l'admin.".into(),
-                    400 => gemini_reason
-                        .map(|r| format!("Requete invalide : {}", r))
-                        .unwrap_or_else(|| "Requete invalide a l'IA.".into()),
-                    _ => format!(
-                        "Erreur IA (code {}). {}",
-                        status.as_u16(),
-                        gemini_reason.unwrap_or_default()
-                    ),
-                };
-
-                yield sse_chunk(&UIMessageChunk::Error { error_text: user_msg });
-                break 'agent_loop;
-            }
-
-            let gemini_resp: Value = match resp.json::<Value>().await {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::error!("Failed to parse Gemini response: {}", e);
+            } else {
+                let Some(ref key) = api_key else {
                     yield sse_chunk(&UIMessageChunk::Error {
-                        error_text: "Invalid AI service response".into(),
+                        error_text: "AI service not configured".into(),
                     });
                     break 'agent_loop;
+                };
+                active_model_name = gemini_model.clone();
+                match call_gemini_step(
+                    &client,
+                    &gemini_model,
+                    key,
+                    &system_prompt,
+                    &contents,
+                    &function_declarations,
+                )
+                .await
+                {
+                    Ok(gres) => {
+                        total_tokens_in += gres.prompt_tokens;
+                        total_tokens_out += gres.output_tokens;
+                        total_tokens_cached += gres.cached_tokens;
+                        total_tokens_thoughts += gres.thought_tokens;
+                        (gres.parts, gres.model_content)
+                    }
+                    Err(user_msg) => {
+                        yield sse_chunk(&UIMessageChunk::Error { error_text: user_msg });
+                        break 'agent_loop;
+                    }
                 }
             };
-
-            if let Some(usage) = gemini_resp.pointer("/usageMetadata") {
-                total_tokens_in += usage
-                    .get("promptTokenCount")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0) as i32;
-                // `candidatesTokenCount` exclut le reasoning interne. Gemini
-                // facture `thoughtsTokenCount` au tarif output, donc le
-                // metering doit sommer les deux sinon on sous-facture.
-                let (billed_out, thoughts) =
-                    crate::ai_models::billed_output_tokens(Some(usage));
-                total_tokens_out += billed_out;
-                total_tokens_thoughts += thoughts;
-                // Implicit/explicit prefix cache (Gemini 2.5+ / doc API). Nom aligné sur la doc Google.
-                let cached = usage
-                    .get("cachedContentTokenCount")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0) as i32;
-                total_tokens_cached += cached;
-                if cached > 0 {
-                    tracing::info!(
-                        target: "baaton.ai.cache",
-                        model = %model,
-                        step_cached_prompt_tokens = cached,
-                        step_prompt_tokens = usage
-                            .get("promptTokenCount")
-                            .and_then(|v| v.as_i64())
-                            .unwrap_or(0),
-                        "Gemini cache: cachedContentTokenCount > 0"
-                    );
-                }
-            }
-
-            let parts = gemini_resp
-                .pointer("/candidates/0/content/parts")
-                .and_then(|p| p.as_array())
-                .cloned()
-                .unwrap_or_default();
 
             if parts.is_empty() {
                 yield sse_chunk(&UIMessageChunk::Error {
@@ -519,9 +458,7 @@ pub fn build_stream(
                 parts.iter().any(|p| p.get("functionCall").is_some());
 
             if has_function_calls {
-                if let Some(model_content) =
-                    gemini_resp.pointer("/candidates/0/content").cloned()
-                {
+                if let Some(model_content) = raw_model_content {
                     contents.push(model_content);
                 } else {
                     contents.push(json!({ "role": "model", "parts": parts }));
@@ -550,6 +487,9 @@ pub fn build_stream(
                     // For non-client-interactive tools, execute_tool will call
                     // resolve_args_ids again — it's idempotent on UUIDs.
                     crate::routes::ai_tools::resolve_args_ids(&pool, &org_ids, &mut input).await;
+                    if tool_name == "propose_issue" {
+                        crate::routes::ai_tools::normalize_propose_issue_args(&mut input);
+                    }
 
                     // Capture Gemini's per-call thoughtSignature and forward it
                     // as AI SDK `providerMetadata`. Without this round-trip,
@@ -722,7 +662,7 @@ pub fn build_stream(
         });
         tracing::info!(
             target: "baaton.ai.cache",
-            model = %model,
+            model = %active_model_name,
             total_prompt_tokens = total_tokens_in,
             total_output_tokens = total_tokens_out,
             total_cached_prompt_tokens = total_tokens_cached,
@@ -736,7 +676,7 @@ pub fn build_stream(
         .bind(&user_id)
         .bind(total_tokens_in)
         .bind(total_tokens_out)
-        .bind(&model)
+        .bind(&active_model_name)
         .bind(Json(meta))
         .execute(&pool)
         .await;
@@ -745,4 +685,145 @@ pub fn build_stream(
         yield sse_chunk(&UIMessageChunk::Finish);
         yield sse_done();
     }
+}
+
+struct GeminiStepResult {
+    parts: Vec<Value>,
+    model_content: Option<Value>,
+    prompt_tokens: i32,
+    output_tokens: i32,
+    cached_tokens: i32,
+    thought_tokens: i32,
+}
+
+async fn call_gemini_step(
+    client: &reqwest::Client,
+    model: &str,
+    api_key: &str,
+    system_prompt: &str,
+    contents: &[Value],
+    function_declarations: &[Value],
+) -> Result<GeminiStepResult, String> {
+    let mut generation_config = json!({
+        "temperature": 0.4,
+        "maxOutputTokens": 8000
+    });
+    crate::ai_models::apply_thinking(
+        &mut generation_config,
+        crate::ai_models::agentic_thinking_config(),
+    );
+
+    let request_body = json!({
+        "contents": contents,
+        "tools": [{ "functionDeclarations": function_declarations }],
+        "systemInstruction": {
+            "parts": [{ "text": system_prompt }]
+        },
+        "generationConfig": generation_config
+    });
+
+    let url = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
+        model, api_key
+    );
+
+    const MAX_RETRIES: usize = 3;
+    let backoff_ms = [1000_u64, 2000, 4000];
+    let mut resp_opt: Option<reqwest::Response> = None;
+    for attempt in 0..=MAX_RETRIES {
+        match client.post(&url).json(&request_body).send().await {
+            Ok(raw) => {
+                let s = raw.status();
+                let is_retryable = s == 429 || s == 503;
+                if !is_retryable || attempt == MAX_RETRIES {
+                    resp_opt = Some(raw);
+                    break;
+                }
+                let wait = backoff_ms[attempt.min(backoff_ms.len() - 1)];
+                tracing::warn!(
+                    "Gemini {} — retrying in {}ms (attempt {}/{})",
+                    s.as_u16(),
+                    wait,
+                    attempt + 1,
+                    MAX_RETRIES
+                );
+                tokio::time::sleep(tokio::time::Duration::from_millis(wait)).await;
+            }
+            Err(e) => {
+                tracing::error!("Gemini request failed (attempt {}): {}", attempt + 1, e);
+                if attempt == MAX_RETRIES {
+                    return Err("Impossible de joindre l'IA. Verifie ta connexion et reessaie.".into());
+                }
+                let wait = backoff_ms[attempt.min(backoff_ms.len() - 1)];
+                tokio::time::sleep(tokio::time::Duration::from_millis(wait)).await;
+            }
+        }
+    }
+
+    let Some(resp) = resp_opt else {
+        return Err("Impossible de joindre l'IA.".into());
+    };
+    let status = resp.status();
+    if !status.is_success() {
+        let err_body = resp.text().await.unwrap_or_default();
+        tracing::error!("Gemini error {}: {}", status.as_u16(), err_body);
+        let gemini_reason: Option<String> = serde_json::from_str::<Value>(&err_body)
+            .ok()
+            .and_then(|v| v.pointer("/error/message").and_then(|m| m.as_str()).map(String::from));
+        let user_msg = match status.as_u16() {
+            429 => format!(
+                "L'IA est debordee (quota Gemini atteint). Reessaie dans quelques secondes. {}",
+                gemini_reason.as_deref().unwrap_or("")
+            )
+            .trim()
+            .to_string(),
+            503 => "L'IA est temporairement indisponible. Reessaie dans un instant.".into(),
+            500..=599 => format!(
+                "Erreur interne de l'IA (code {}). Reessaie dans un moment.",
+                status.as_u16()
+            ),
+            401 | 403 => "L'IA n'est pas configuree correctement (cle API). Contacte l'admin.".into(),
+            400 => gemini_reason
+                .map(|r| format!("Requete invalide : {}", r))
+                .unwrap_or_else(|| "Requete invalide a l'IA.".into()),
+            _ => format!(
+                "Erreur IA (code {}). {}",
+                status.as_u16(),
+                gemini_reason.unwrap_or_default()
+            ),
+        };
+        return Err(user_msg);
+    }
+
+    let gemini_resp: Value = resp
+        .json::<Value>()
+        .await
+        .map_err(|_| "Invalid AI service response".to_string())?;
+
+    let usage = gemini_resp.pointer("/usageMetadata");
+    let prompt_tokens = usage
+        .and_then(|u| u.get("promptTokenCount"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0) as i32;
+    let (output_tokens, thought_tokens) = crate::ai_models::billed_output_tokens(usage);
+    let cached_tokens = usage
+        .and_then(|u| u.get("cachedContentTokenCount"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0) as i32;
+
+    let parts = gemini_resp
+        .pointer("/candidates/0/content/parts")
+        .and_then(|p| p.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let model_content = gemini_resp.pointer("/candidates/0/content").cloned();
+
+    Ok(GeminiStepResult {
+        parts,
+        model_content,
+        prompt_tokens,
+        output_tokens,
+        cached_tokens,
+        thought_tokens,
+    })
 }

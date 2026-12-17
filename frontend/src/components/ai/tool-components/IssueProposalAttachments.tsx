@@ -21,7 +21,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useAuth } from '@clerk/clerk-react';
-import { ImagePlus, X, AlertCircle, Loader2, FileText } from 'lucide-react';
+import { Paperclip, X, AlertCircle, Loader2, FileText } from 'lucide-react';
 import { resolveApiOrigin } from '@/lib/api-origin';
 import { cn } from '@/lib/utils';
 
@@ -53,6 +53,7 @@ const ALLOWED_DOC_MIME = new Set([
   'text/plain',
   'text/csv',
   'text/markdown',
+  'text/html',
   'application/json',
   'application/msword',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -62,10 +63,10 @@ const ALLOWED_DOC_MIME = new Set([
   'application/vnd.openxmlformats-officedocument.presentationml.presentation',
   'application/zip',
 ]);
-const DOC_EXT_RE = /\.(pdf|txt|csv|md|markdown|json|docx?|xlsx?|pptx?|zip)$/i;
+const DOC_EXT_RE = /\.(pdf|txt|csv|md|markdown|html?|json|docx?|xlsx?|pptx?|zip)$/i;
 const ACCEPTED_INPUT =
   'image/webp,image/jpeg,image/png,image/gif,image/heic,image/heif,image/avif,' +
-  '.pdf,.txt,.csv,.md,.json,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.zip';
+  '.pdf,.txt,.csv,.md,.markdown,.html,.htm,.json,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.zip';
 
 function isImageInput(file: File): boolean {
   return file.type.startsWith('image/') || /\.(webp|jpe?g|png|gif|heic|heif|avif)$/i.test(file.name);
@@ -180,7 +181,8 @@ export function IssueProposalAttachments({ attachments, onChange, disabled }: Pr
       size = file.size;
       // Normalize a couple of common empty/loose mimes to the backend allowlist.
       mime = file.type
-        || (/\.md$/i.test(name) ? 'text/markdown'
+        || (/\.md$|\.markdown$/i.test(name) ? 'text/markdown'
+          : /\.html?$/i.test(name) ? 'text/html'
           : /\.csv$/i.test(name) ? 'text/csv'
           : /\.json$/i.test(name) ? 'application/json'
           : /\.txt$/i.test(name) ? 'text/plain'
@@ -270,10 +272,6 @@ export function IssueProposalAttachments({ attachments, onChange, disabled }: Pr
 
   return (
     <div>
-      <label className="block text-[10px] font-medium text-muted uppercase tracking-wide mb-1.5">
-        Pièces jointes <span className="text-muted/60 normal-case">— optionnel ({attachments.length}/{MAX_COUNT})</span>
-      </label>
-
       <div
         ref={dropZoneRef}
         tabIndex={-1}
@@ -285,8 +283,8 @@ export function IssueProposalAttachments({ attachments, onChange, disabled }: Pr
           void handleFiles(e.dataTransfer.files);
         }}
         className={cn(
-          'rounded-lg border border-dashed transition-colors',
-          isDragOver ? 'border-amber-500 bg-amber-500/5' : 'border-border',
+          'rounded-lg border border-border/80 transition-colors',
+          isDragOver && 'border-amber-500 bg-amber-500/5',
           disabled && 'opacity-50',
         )}
       >
@@ -366,9 +364,11 @@ export function IssueProposalAttachments({ attachments, onChange, disabled }: Pr
             <span>Limite atteinte ({MAX_COUNT} fichiers)</span>
           ) : (
             <>
-              <ImagePlus size={attachments.length === 0 ? 15 : 12} className={attachments.length === 0 ? 'text-amber-500' : undefined} />
-              <span>Ajouter un fichier</span>
-              <span className="text-muted/60">— image ou doc, glisser, coller (⌘V) ou cliquer</span>
+              <Paperclip size={12} className="text-muted" />
+              <span>Pièce jointe</span>
+              {attachments.length > 0 && (
+                <span className="text-muted tabular-nums">({attachments.length}/{MAX_COUNT})</span>
+              )}
             </>
           )}
         </button>

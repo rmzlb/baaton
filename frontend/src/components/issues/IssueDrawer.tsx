@@ -5,7 +5,7 @@ import { useClerkMembers } from '@/hooks/useClerkMembers';
 import { useOrgMembers } from '@/hooks/useOrgMembers';
 import DOMPurify from 'dompurify';
 import {
-  X, ChevronDown, Tag, User, Calendar,
+  X, ChevronDown, ChevronRight, Tag, User, Calendar,
   MessageSquare, Activity, Bot, CheckCircle2, AlertTriangle, OctagonAlert,
   Minus, ArrowUp, ArrowDown, Bug, Sparkles, Zap, HelpCircle,
   FileText, GitPullRequest, TestTube2, Paperclip, Upload, Image,
@@ -22,6 +22,7 @@ import { cn, timeAgo } from '@/lib/utils';
 import { evaluateIssueSla } from '@/lib/sla';
 import { NotionEditor } from '@/components/shared/NotionEditor';
 import { MarkdownRenderer } from '@/components/shared/MarkdownRenderer';
+import { parseTicketMarkdown } from '@/lib/ticket-markdown';
 import { ActivityTimeline } from '@/components/issues/ActivityTimeline';
 import { creatorIdentity } from '@/lib/creator';
 import { StatusTime } from '@/components/issues/StatusTime';
@@ -1134,6 +1135,112 @@ function isHtmlDescription(text: string | null): boolean {
   return (text || '').trim().startsWith('<');
 }
 
+function StructuredDescription({ content }: { content: string }) {
+  const parsed = useMemo(() => parseTicketMarkdown(content), [content]);
+
+  if (!parsed.isStructured) {
+    return (
+      <div className="issue-desc-prose [&_p]:whitespace-pre-line">
+        <MarkdownRenderer content={content} />
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-3">
+      {(parsed.currentText || parsed.expectedText) && (
+        <div className="rounded-lg border border-border bg-bg/50 px-3 py-2.5 space-y-1.5 text-[12px] leading-relaxed">
+          {parsed.currentText && (
+            <div className="grid grid-cols-[88px_1fr] gap-2">
+              <span className="text-[10px] font-medium uppercase tracking-wider text-muted pt-0.5">
+                {parsed.currentLabel}
+              </span>
+              <span className="text-primary">{parsed.currentText}</span>
+            </div>
+          )}
+          {parsed.expectedText && (
+            <div className="grid grid-cols-[88px_1fr] gap-2">
+              <span className="text-[10px] font-medium uppercase tracking-wider text-emerald-400 pt-0.5">
+                {parsed.expectedLabel}
+              </span>
+              <span className="text-primary font-medium">{parsed.expectedText}</span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {parsed.topExtraMarkdown && (
+        <div className="issue-desc-prose [&_p]:whitespace-pre-line">
+          <MarkdownRenderer content={parsed.topExtraMarkdown} />
+        </div>
+      )}
+
+      {parsed.openQuestions.length > 0 && (
+        <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-[11px]">
+          <div className="text-[10px] font-medium uppercase tracking-wider text-amber-400 mb-1">
+            À arbitrer ({parsed.openQuestions.length})
+          </div>
+          <ul className="list-disc pl-4 space-y-0.5 text-secondary">
+            {parsed.openQuestions.map((q, idx) => (
+              <li key={idx}>{q}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {parsed.detailsMarkdown && (
+        <details className="group rounded-lg border border-border bg-bg/30 overflow-hidden">
+          <summary
+            onDoubleClick={(e) => e.stopPropagation()}
+            className="flex items-center justify-between gap-2 px-3 py-2 text-[11px] font-medium text-secondary cursor-pointer select-none hover:bg-surface-hover/50 transition-colors list-none"
+          >
+            <span className="flex items-center gap-1.5">
+              <ChevronRight size={12} className="text-muted transition-transform group-open:rotate-90" />
+              Détails &amp; dossier dev
+            </span>
+            <span className="text-[10px] text-muted tabular-nums">
+              {parsed.detailsCount} {parsed.detailsCount > 1 ? 'points' : 'point'}
+            </span>
+          </summary>
+          <div className="border-t border-border px-3 py-2.5 issue-desc-prose [&_p]:whitespace-pre-line">
+            <MarkdownRenderer content={parsed.detailsMarkdown} />
+          </div>
+        </details>
+      )}
+
+      {parsed.sourceMarkdown && (
+        <details className="group rounded-lg border border-border bg-bg/20 overflow-hidden">
+          <summary
+            onDoubleClick={(e) => e.stopPropagation()}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-[11px] text-muted cursor-pointer select-none hover:bg-surface-hover/50 transition-colors list-none"
+          >
+            <ChevronRight size={12} className="transition-transform group-open:rotate-90" />
+            Demande d’origine
+          </summary>
+          <div className="border-t border-border px-3 py-2 issue-desc-prose text-secondary [&_p]:whitespace-pre-line">
+            <MarkdownRenderer content={parsed.sourceMarkdown} />
+          </div>
+        </details>
+      )}
+
+      {parsed.contextMarkdown && (
+        <details className="group rounded-lg border border-border bg-bg/20 overflow-hidden">
+          <summary
+            onDoubleClick={(e) => e.stopPropagation()}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-[11px] text-muted cursor-pointer select-none hover:bg-surface-hover/50 transition-colors list-none"
+          >
+            <ChevronRight size={12} className="transition-transform group-open:rotate-90" />
+            Contexte technique
+          </summary>
+          <div className="border-t border-border px-3 py-2 issue-desc-prose text-secondary [&_p]:whitespace-pre-line">
+            <MarkdownRenderer content={parsed.contextMarkdown} />
+          </div>
+        </details>
+      )}
+    </div>
+  );
+}
+
 function DescriptionView({ description, editing, editAsMarkdown, draft, hasUnsavedChanges, isSaving, onStartEdit, onDraftChange, onSave, onCancel, t }: DescriptionViewProps) {
   if (editing) {
     return (
@@ -1219,7 +1326,7 @@ function DescriptionView({ description, editing, editAsMarkdown, draft, hasUnsav
               dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(description, { ADD_DATA_URI_TAGS: ['img'], ADD_ATTR: ['target'], ALLOWED_URI_REGEXP: /^(?:(?:https?|data):)/i }) }}
             />
           ) : (
-            <div className="issue-desc-prose [&_p]:whitespace-pre-line"><MarkdownRenderer content={description} /></div>
+            <StructuredDescription content={description} />
           )}
         </div>
       ) : (

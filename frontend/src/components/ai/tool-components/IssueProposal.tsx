@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Sparkles, Check, X } from 'lucide-react';
+import { Sparkles, Check, X, Pencil, ChevronRight, AlertCircle } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useApi } from '@/hooks/useApi';
 import { Input } from '@/components/ui/input';
@@ -16,6 +16,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
+import { MarkdownRenderer } from '@/components/shared/MarkdownRenderer';
+import { parseTicketMarkdown } from '@/lib/ticket-markdown';
 import type { DynamicToolUIPart } from 'ai';
 import { IssueProposalAttachments, type ProposalAttachment } from './IssueProposalAttachments';
 
@@ -40,6 +42,20 @@ interface IssueProposalProps {
 const TYPE_OPTIONS = ['bug', 'feature', 'improvement', 'question'] as const;
 const PRIORITY_OPTIONS = ['urgent', 'high', 'medium', 'low'] as const;
 
+const TYPE_LABELS: Record<(typeof TYPE_OPTIONS)[number], string> = {
+  bug: 'Bug',
+  feature: 'Évolution',
+  improvement: 'Amélioration',
+  question: 'Question',
+};
+
+const PRIORITY_LABELS: Record<(typeof PRIORITY_OPTIONS)[number], string> = {
+  urgent: 'Urgent',
+  high: 'Haute',
+  medium: 'Moyenne',
+  low: 'Basse',
+};
+
 const PRIORITY_STYLE: Record<string, string> = {
   urgent: 'bg-red-500/15 text-red-500 border-red-500/30',
   high: 'bg-orange-500/15 text-orange-500 border-orange-500/30',
@@ -51,7 +67,7 @@ const TYPE_STYLE: Record<string, string> = {
   bug: 'bg-red-500/15 text-red-500 border-red-500/30',
   feature: 'bg-violet-500/15 text-violet-500 border-violet-500/30',
   improvement: 'bg-blue-500/15 text-blue-500 border-blue-500/30',
-  question: 'bg-zinc-500/15 text-zinc-400 border-zinc-500/30',
+  question: 'bg-surface-hover text-secondary border-border',
 };
 
 function shortOrg(orgId: string): string {
@@ -70,11 +86,6 @@ export default function IssueProposal({ part, addToolOutput, inBatch }: IssuePro
   });
 
   const [projectId, setProjectId] = useState<string>(input.project_id || '');
-
-  // Defensive fallback: if the agent passes a prefix (e.g. "HLM") or name instead of a UUID,
-  // resolve it client-side once projects load so the Select preselects correctly. The backend
-  // also resolves before emitting, but this keeps the form robust if that path is bypassed
-  // (older deployment, partial outage, user on slow network). Runs once per project list load.
   useEffect(() => {
     if (!projectId || projects.length === 0) return;
     const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -88,22 +99,23 @@ export default function IssueProposal({ part, addToolOutput, inBatch }: IssuePro
     const byNameHint = projects.find(p => (p.name || '').toLowerCase().includes(raw.toLowerCase()));
     if (byNameHint) setProjectId(byNameHint.id);
   }, [projects, projectId]);
+
   const [title, setTitle] = useState(input.title || '');
   const [description, setDescription] = useState(input.description || '');
-  const [type, setType] = useState<typeof TYPE_OPTIONS[number]>(
-    (input.type as typeof TYPE_OPTIONS[number]) || 'feature',
+  const [type, setType] = useState<(typeof TYPE_OPTIONS)[number]>(
+    (input.type as (typeof TYPE_OPTIONS)[number]) || 'improvement',
   );
-  const [priority, setPriority] = useState<typeof PRIORITY_OPTIONS[number]>(
-    (input.priority as typeof PRIORITY_OPTIONS[number]) || 'medium',
+  const [priority, setPriority] = useState<(typeof PRIORITY_OPTIONS)[number]>(
+    (input.priority as (typeof PRIORITY_OPTIONS)[number]) || 'medium',
   );
   const [attachments, setAttachments] = useState<ProposalAttachment[]>([]);
+  const [editing, setEditing] = useState(false);
+
+  const parsed = useMemo(() => parseTicketMarkdown(description), [description]);
 
   if (part.state === 'output-available') {
     const output = part.output as { approved: boolean; finalValues?: { title?: string } } | undefined;
     if (output?.approved) {
-      // This is the approval step only — the actual DB insert happens in the
-      // next agent turn via create_issue. We say "Approuvé" to avoid showing
-      // "Créé" twice (once here, once when create_issue's result renders).
       return (
         <div className="flex items-center gap-2 rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-3 py-2">
           <Check size={14} className="text-emerald-500 shrink-0" />
@@ -143,16 +155,13 @@ export default function IssueProposal({ part, addToolOutput, inBatch }: IssuePro
         approved: true,
         finalValues: {
           project_id: projectId,
-          title,
+          title: title.trim(),
           description,
           type,
           priority,
           tags: input.tags ?? [],
           category: input.category ?? [],
           status: 'backlog',
-          // Strip preview_url before sending — backend only persists the
-          // stable s3:// marker (`url`). preview_url is a presigned link
-          // local to this card, never leaves the browser.
           attachments: attachments.map(a => ({
             url: a.url,
             name: a.name,
@@ -172,159 +181,267 @@ export default function IssueProposal({ part, addToolOutput, inBatch }: IssuePro
     });
   };
 
+  const cyclePriority = () => {
+    const idx = PRIORITY_OPTIONS.indexOf(priority);
+    setPriority(PRIORITY_OPTIONS[(idx + 1) % PRIORITY_OPTIONS.length]);
+  };
+
   const isMultiOrg = projectsByOrg.length > 1;
   const titleMissing = !title.trim();
   const projectMissing = !projectId || !projects.find(p => p.id === projectId);
   const canApprove = !titleMissing && !projectMissing;
+  const showForm = editing || titleMissing || projectMissing;
 
   return (
-    <div className="rounded-2xl border border-border bg-surface overflow-hidden relative">
-      {/* Left accent bar — Baaton kanban card style */}
+    <div className="rounded-xl border border-border bg-surface overflow-hidden relative">
       <div className="absolute left-0 top-0 bottom-0 w-[3px] bg-amber-500" />
 
-      <div className="px-4 pt-3 pb-2 flex items-center gap-2">
-        <Sparkles size={14} className="text-amber-500 shrink-0" />
+      {/* Header */}
+      <div className="px-3.5 py-2.5 flex items-center gap-2 border-b border-border/60">
+        <Sparkles size={13} className="text-amber-500 shrink-0" />
         <span className="text-[10px] font-semibold text-muted uppercase tracking-wider">
           Nouvelle issue
         </span>
-        <Badge variant="secondary" className="ml-auto h-5 font-mono text-[10px]">
+        <Badge variant="secondary" className="h-5 font-mono text-[10px] tabular-nums">
           {currentPrefix}
         </Badge>
+        <button
+          type="button"
+          onClick={() => setEditing(v => !v)}
+          className={cn(
+            'ml-auto inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/30',
+            showForm
+              ? 'border-amber-500/40 bg-amber-500/10 text-amber-500'
+              : 'border-border bg-surface-hover/50 text-secondary hover:text-primary',
+          )}
+        >
+          {showForm ? <Check size={11} /> : <Pencil size={11} />}
+          <span>{showForm ? 'Aperçu' : 'Modifier'}</span>
+        </button>
       </div>
 
-      <div className="px-4 pb-4 space-y-3">
-        <div>
-          <label className="block text-[10px] font-medium text-muted uppercase tracking-wide mb-1">
-            Projet {projectMissing && <span className="text-red-500 normal-case">— requis</span>}
-          </label>
-          <Select value={projectId} onValueChange={setProjectId}>
-            <SelectTrigger
-              className={cn(
-                // h-10 + text-base on mobile prevents iOS auto-zoom and meets ~40px tap target.
-                // sm+: density-optimized 36px row.
-                'w-full h-10 sm:h-9 text-base sm:text-[13px]',
-                projectMissing && 'border-red-500/50 focus:ring-red-500/30',
-              )}
+      {/* Body */}
+      <div className="px-3.5 py-3 space-y-2.5">
+        {!showForm ? (
+          <>
+            {/* Interactive Type + Priority pills */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1" role="radiogroup" aria-label="Type">
+                {TYPE_OPTIONS.map(t => (
+                  <button
+                    key={t}
+                    type="button"
+                    role="radio"
+                    aria-checked={type === t}
+                    onClick={() => setType(t)}
+                    className={cn(
+                      'rounded-full px-2.5 py-0.5 text-[11px] font-medium border transition-colors active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/30',
+                      type === t ? TYPE_STYLE[t] : 'border-border text-muted hover:text-primary',
+                    )}
+                  >
+                    {TYPE_LABELS[t]}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={cyclePriority}
+                title="Cliquer pour changer la priorité"
+                className={cn(
+                  'ml-auto rounded-full px-2.5 py-0.5 text-[11px] font-medium border transition-colors active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/30',
+                  PRIORITY_STYLE[priority],
+                )}
+              >
+                {PRIORITY_LABELS[priority]}
+              </button>
+            </div>
+
+            {/* Title */}
+            <button
+              type="button"
+              onClick={() => setEditing(true)}
+              className="block w-full text-left text-[13.5px] font-semibold text-primary leading-snug hover:text-amber-500 transition-colors"
             >
-              <SelectValue placeholder={projects.length === 0 ? "Chargement…" : "Sélectionner un projet"} />
-            </SelectTrigger>
-            <SelectContent>
-              {isMultiOrg ? (
-                projectsByOrg.map(([orgId, orgProjects]) => (
-                  <SelectGroup key={orgId}>
-                    <SelectLabel className="text-[10px] font-medium text-muted uppercase tracking-wide">
-                      Org {shortOrg(orgId)}
-                    </SelectLabel>
-                    {orgProjects.map(p => (
+              {title}
+            </button>
+
+            {/* Layer 0: Scannable contrast (< 10 s) */}
+            {parsed.isStructured && (parsed.currentText || parsed.expectedText) ? (
+              <div className="rounded-lg border border-border overflow-hidden text-[12px]">
+                {parsed.currentText && (
+                  <div className="grid grid-cols-[84px_1fr] gap-2 px-3 py-2 bg-surface-hover/40">
+                    <span className={cn(
+                      'text-[10px] font-semibold uppercase tracking-wide pt-0.5',
+                      type === 'bug' ? 'text-red-500' : 'text-muted',
+                    )}>
+                      {parsed.currentLabel}
+                    </span>
+                    <span className="text-primary leading-relaxed">{parsed.currentText}</span>
+                  </div>
+                )}
+                {parsed.expectedText && (
+                  <div className="grid grid-cols-[84px_1fr] gap-2 px-3 py-2 border-t border-border/70 bg-surface">
+                    <span className="text-[10px] font-semibold uppercase tracking-wide text-emerald-500 pt-0.5">
+                      {parsed.expectedLabel}
+                    </span>
+                    <span className="text-primary leading-relaxed">{parsed.expectedText}</span>
+                  </div>
+                )}
+              </div>
+            ) : description.trim() ? (
+              <div className="rounded-lg border border-border/80 bg-surface-hover/25 px-3 py-2 text-[12px]">
+                <MarkdownRenderer content={description} />
+              </div>
+            ) : null}
+
+            {/* Blocking open questions (only when present) */}
+            {parsed.openQuestions.length > 0 && (
+              <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11.5px]">
+                <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wide text-amber-500 mb-1">
+                  <AlertCircle size={11} />
+                  <span>À arbitrer ({parsed.openQuestions.length})</span>
+                </div>
+                <ul className="list-disc pl-4 space-y-0.5 text-primary">
+                  {parsed.openQuestions.map((q, i) => (
+                    <li key={i}>{q}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {/* Layer 1: Single collapsible details block (same Markdown source of truth) */}
+            {parsed.detailsMarkdown && (
+              <details className="group rounded-lg border border-border bg-surface-hover/25 overflow-hidden">
+                <summary className="flex items-center gap-1.5 px-3 py-2 text-[11.5px] font-medium text-secondary cursor-pointer select-none list-none hover:text-primary transition-colors">
+                  <ChevronRight size={13} className="text-muted transition-transform group-open:rotate-90 shrink-0" />
+                  <span>Détails &amp; dossier dev</span>
+                  <span className="ml-auto text-[10px] text-muted tabular-nums">
+                    {parsed.detailsCount} élément{parsed.detailsCount > 1 ? 's' : ''}
+                  </span>
+                </summary>
+                <div className="border-t border-border px-3 py-2.5 bg-surface">
+                  <MarkdownRenderer content={parsed.detailsMarkdown} />
+                </div>
+              </details>
+            )}
+          </>
+        ) : (
+          /* Edit mode: Project + Title + Type/Priority + ONE unified Markdown block */
+          <div className="space-y-3">
+            <div>
+              <label className="block text-[10px] font-medium text-muted uppercase tracking-wide mb-1">
+                Projet {projectMissing && <span className="text-red-500 normal-case">— requis</span>}
+              </label>
+              <Select value={projectId} onValueChange={setProjectId}>
+                <SelectTrigger className={cn('w-full h-9 text-[13px]', projectMissing && 'border-red-500/50')}>
+                  <SelectValue placeholder={projects.length === 0 ? 'Chargement…' : 'Sélectionner un projet'} />
+                </SelectTrigger>
+                <SelectContent>
+                  {isMultiOrg ? (
+                    projectsByOrg.map(([orgId, orgProjects]) => (
+                      <SelectGroup key={orgId}>
+                        <SelectLabel className="text-[10px] font-medium text-muted uppercase tracking-wide">
+                          Org {shortOrg(orgId)}
+                        </SelectLabel>
+                        {orgProjects.map(p => (
+                          <SelectItem key={p.id} value={p.id} className="text-[13px]">
+                            <span className="font-medium">{p.name}</span>
+                            <span className="ml-2 font-mono text-[11px] text-muted">{p.prefix}</span>
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    ))
+                  ) : (
+                    projects.map(p => (
                       <SelectItem key={p.id} value={p.id} className="text-[13px]">
                         <span className="font-medium">{p.name}</span>
                         <span className="ml-2 font-mono text-[11px] text-muted">{p.prefix}</span>
                       </SelectItem>
-                    ))}
-                  </SelectGroup>
-                ))
-              ) : (
-                projects.map(p => (
-                  <SelectItem key={p.id} value={p.id} className="text-[13px]">
-                    <span className="font-medium">{p.name}</span>
-                    <span className="ml-2 font-mono text-[11px] text-muted">{p.prefix}</span>
-                  </SelectItem>
-                ))
-              )}
-            </SelectContent>
-          </Select>
-        </div>
-
-        <div>
-          <label className="block text-[10px] font-medium text-muted uppercase tracking-wide mb-1">
-            Titre {titleMissing && <span className="text-red-500 normal-case">— requis</span>}
-          </label>
-          <Input
-            value={title}
-            onChange={e => setTitle(e.target.value)}
-            placeholder="Titre clair, sans prefix"
-            // text-base on mobile to prevent iOS auto-zoom on focus.
-            className={cn(
-              'h-10 sm:h-9 text-base sm:text-[13px]',
-              titleMissing && 'border-red-500/50 focus-visible:ring-red-500/30',
-            )}
-          />
-        </div>
-
-        <div>
-          <label className="block text-[10px] font-medium text-muted uppercase tracking-wide mb-1">
-            Description
-          </label>
-          <Textarea
-            value={description}
-            onChange={e => setDescription(e.target.value)}
-            rows={4}
-            placeholder="Détails, reproduction, contexte..."
-            // text-base on mobile to prevent iOS auto-zoom on focus.
-            className="text-base sm:text-[12px] resize-none"
-          />
-        </div>
-
-        <IssueProposalAttachments
-          attachments={attachments}
-          onChange={setAttachments}
-        />
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div>
-            <label className="block text-[10px] font-medium text-muted uppercase tracking-wide mb-1.5">
-              Type
-            </label>
-            <div className="flex flex-wrap gap-1.5" role="radiogroup" aria-label="Type">
-              {TYPE_OPTIONS.map(t => (
-                <button
-                  key={t}
-                  type="button"
-                  role="radio"
-                  aria-checked={type === t}
-                  onClick={() => setType(t)}
-                  // min-h 32px tap target with comfortable padding on mobile.
-                  className={cn(
-                    'rounded-full px-3 py-1.5 sm:px-2.5 sm:py-1 text-[12px] sm:text-[11px] font-medium border capitalize transition-all min-h-[32px] inline-flex items-center justify-center focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/40',
-                    type === t
-                      ? TYPE_STYLE[t]
-                      : 'border-border text-muted hover:text-primary',
+                    ))
                   )}
-                >
-                  {t}
-                </button>
-              ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-medium text-muted uppercase tracking-wide mb-1">
+                Titre {titleMissing && <span className="text-red-500 normal-case">— requis</span>}
+              </label>
+              <Input
+                value={title}
+                onChange={e => setTitle(e.target.value)}
+                placeholder="Écran : fait précis"
+                className={cn('h-9 text-[13px]', titleMissing && 'border-red-500/50')}
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div>
+                <label className="block text-[10px] font-medium text-muted uppercase tracking-wide mb-1">
+                  Type
+                </label>
+                <div className="flex flex-wrap gap-1" role="radiogroup" aria-label="Type">
+                  {TYPE_OPTIONS.map(t => (
+                    <button
+                      key={t}
+                      type="button"
+                      role="radio"
+                      aria-checked={type === t}
+                      onClick={() => setType(t)}
+                      className={cn(
+                        'rounded-full px-2.5 py-1 text-[11px] font-medium border transition-colors',
+                        type === t ? TYPE_STYLE[t] : 'border-border text-muted hover:text-primary',
+                      )}
+                    >
+                      {TYPE_LABELS[t]}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <label className="block text-[10px] font-medium text-muted uppercase tracking-wide mb-1">
+                  Priorité
+                </label>
+                <div className="flex flex-wrap gap-1" role="radiogroup" aria-label="Priorité">
+                  {PRIORITY_OPTIONS.map(p => (
+                    <button
+                      key={p}
+                      type="button"
+                      role="radio"
+                      aria-checked={priority === p}
+                      onClick={() => setPriority(p)}
+                      className={cn(
+                        'rounded-full px-2.5 py-1 text-[11px] font-medium border transition-colors',
+                        priority === p ? PRIORITY_STYLE[p] : 'border-border text-muted hover:text-primary',
+                      )}
+                    >
+                      {PRIORITY_LABELS[p]}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-medium text-muted uppercase tracking-wide mb-1">
+                Description (Markdown)
+              </label>
+              <Textarea
+                value={description}
+                onChange={e => setDescription(e.target.value)}
+                rows={Math.min(18, Math.max(7, description.split('\n').length + 1))}
+                placeholder="**Constaté** — …&#10;**Attendu** — …&#10;&#10;## Détails&#10;…"
+                className="font-mono text-[12px] leading-relaxed resize-y"
+              />
             </div>
           </div>
+        )}
 
-          <div>
-            <label className="block text-[10px] font-medium text-muted uppercase tracking-wide mb-1.5">
-              Priorité
-            </label>
-            <div className="flex flex-wrap gap-1.5" role="radiogroup" aria-label="Priorité">
-              {PRIORITY_OPTIONS.map(p => (
-                <button
-                  key={p}
-                  type="button"
-                  role="radio"
-                  aria-checked={priority === p}
-                  onClick={() => setPriority(p)}
-                  className={cn(
-                    'rounded-full px-3 py-1.5 sm:px-2.5 sm:py-1 text-[12px] sm:text-[11px] font-medium border capitalize transition-all min-h-[32px] inline-flex items-center justify-center focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/40',
-                    priority === p
-                      ? PRIORITY_STYLE[p]
-                      : 'border-border text-muted hover:text-primary',
-                  )}
-                >
-                  {p}
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
+        {/* Attachments — always 1-click accessible */}
+        <IssueProposalAttachments attachments={attachments} onChange={setAttachments} />
 
         {((input.category && input.category.length > 0) || (input.tags && input.tags.length > 0)) && (
-          <div className="flex flex-wrap gap-1.5">
+          <div className="flex flex-wrap gap-1">
             {input.category?.map(c => (
               <Badge key={c} variant="outline" className="h-5 text-[10px]">
                 {c}
@@ -340,10 +457,10 @@ export default function IssueProposal({ part, addToolOutput, inBatch }: IssuePro
       </div>
 
       {!inBatch && (
-        <div className="flex items-center justify-between gap-2 px-4 py-2.5 border-t border-border bg-surface-hover/30">
+        <div className="flex items-center justify-between gap-2 px-3.5 py-2 border-t border-border bg-surface-hover/30">
           <span className="text-[11px] text-muted">
             {!canApprove ? (
-              <span className="text-red-500">Remplis les champs requis avant d'approuver</span>
+              <span className="text-red-500">Complétez les champs requis</span>
             ) : (
               <span>Prêt à créer</span>
             )}

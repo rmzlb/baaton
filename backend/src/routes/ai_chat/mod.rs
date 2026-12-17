@@ -1,5 +1,6 @@
 pub mod types;
 pub mod convert;
+pub mod open_native;
 pub mod stream;
 
 use axum::{
@@ -84,15 +85,15 @@ pub async fn chat_handler(
         ));
     }
 
-    let api_key = match std::env::var("GEMINI_API_KEY") {
-        Ok(k) if !k.is_empty() => k,
-        _ => {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": "AI service not configured"})),
-            ));
-        }
-    };
+    let api_key = std::env::var("GEMINI_API_KEY")
+        .ok()
+        .filter(|k| !k.trim().is_empty());
+    if api_key.is_none() && !open_native::is_configured() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "AI service not configured"})),
+        ));
+    }
 
     // Cap history length. The window must open on a user message: slicing in
     // the middle of a tool exchange leaves an assistant `functionCall` with no
