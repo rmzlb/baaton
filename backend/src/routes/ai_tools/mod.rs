@@ -1760,18 +1760,175 @@ async fn list_project_prefixes(pool: &PgPool, org_ids: &[String]) -> Vec<String>
     .unwrap_or_default()
 }
 
-/// Repair stringified JSON arrays (a known Qwen 4 tool-calling quirk) and
-/// compose the single unified 2-layer Markdown `description` from structured
-/// `propose_issue` fields. Leaves legacy free-form `description` untouched when
-/// structured fields are absent.
+fn strip_list_marker(line: &str) -> &str {
+    let s = line.trim();
+    let after_marker = if let Some(rest) = s
+        .strip_prefix("- ")
+        .or_else(|| s.strip_prefix("* "))
+        .or_else(|| s.strip_prefix("• "))
+    {
+        rest.trim()
+    } else {
+        let bytes = s.as_bytes();
+        let mut idx = 0;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx > 0
+            && idx + 1 < bytes.len()
+            && (bytes[idx] == b'.' || bytes[idx] == b')')
+            && bytes[idx + 1] == b' '
+        {
+            s[idx + 2..].trim()
+        } else {
+            s
+        }
+    };
+    after_marker
+        .strip_prefix("[ ] ")
+        .or_else(|| after_marker.strip_prefix("[x] "))
+        .or_else(|| after_marker.strip_prefix("[X] "))
+        .map(str::trim)
+        .unwrap_or(after_marker)
+}
+
+fn is_unknown_placeholder(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "" | "non précisé"
+            | "non precise"
+            | "non précisé."
+            | "non precise."
+            | "inconnu"
+            | "n/a"
+            | "-"
+            | "?"
+    )
+}
+
+fn parse_json_string_array(text: &str) -> Option<Vec<String>> {
+    let t = text.trim().trim_end_matches('.').trim();
+    if !t.starts_with('[') {
+        return None;
+    }
+    let candidate = if t.ends_with(']') {
+        t.to_string()
+    } else {
+        format!("{}]", t.trim_end_matches([',', ' ']))
+    };
+    let Value::Array(parsed) = serde_json::from_str::<Value>(&candidate).ok()? else {
+        return None;
+    };
+    if !parsed.iter().all(|v| v.is_string()) {
+        return None;
+    }
+    Some(
+        parsed
+            .into_iter()
+            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !is_unknown_placeholder(s))
+            .collect(),
+    )
+}
+
+fn parse_string_list(v: Option<&Value>, max_items: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(val) = v else { return out };
+    let push_text = |text: &str, out: &mut Vec<String>| {
+        if let Some(parsed) = parse_json_string_array(text) {
+            out.extend(parsed);
+            return;
+        }
+        let normalized = text.replace("\\n", "\n").replace("\r\n", "\n");
+        let trimmed = normalized.trim();
+        if trimmed.is_empty() || trimmed == "[]" || is_unknown_placeholder(trimmed) {
+            return;
+        }
+        let mut lines: Vec<String> = trimmed
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.len() == 1 && lines[0].starts_with("1. ") && lines[0].contains(" 2. ") {
+            let mut split_items: Vec<String> = Vec::new();
+            let mut rest = lines[0].as_str();
+            let mut next_num = 2usize;
+            while let Some(idx) = rest.find(&format!(" {}. ", next_num)) {
+                split_items.push(rest[..idx].trim().to_string());
+                rest = rest[idx + 1..].trim();
+                next_num += 1;
+            }
+            if !rest.is_empty() {
+                split_items.push(rest.to_string());
+            }
+            if split_items.len() > 1 {
+                lines = split_items;
+            }
+        }
+        for line in lines {
+            let cleaned = strip_list_marker(&line);
+            if !is_unknown_placeholder(cleaned) {
+                out.push(cleaned.to_string());
+            }
+        }
+    };
+    match val {
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    if let Some(parsed) = parse_json_string_array(s) {
+                        out.extend(parsed);
+                    } else {
+                        let cleaned = strip_list_marker(s);
+                        if !is_unknown_placeholder(cleaned) {
+                            out.push(cleaned.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        Value::String(s) => push_text(s, &mut out),
+        _ => {}
+    }
+    out.truncate(max_items);
+    out
+}
+
+fn parse_json_array_value(v: Option<&Value>) -> Option<Vec<Value>> {
+    match v? {
+        Value::Array(arr) => Some(arr.clone()),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if !trimmed.starts_with('[') {
+                return None;
+            }
+            match serde_json::from_str::<Value>(trimmed).ok()? {
+                Value::Array(arr) => Some(arr),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Repair stringified JSON arrays, bulleted strings, and enum case slips (known
+/// Qwen 4 tool-calling quirks) and compose the single unified 2-layer Markdown
+/// `description` from structured `propose_issue` fields. Leaves legacy free-form
+/// `description` untouched when structured fields are absent.
 pub fn normalize_propose_issue_args(args: &mut Value, fallback_original_request: Option<&str>) {
     fn clean_str(v: Option<&Value>) -> String {
-        let s = v.and_then(|x| x.as_str()).unwrap_or("").trim();
-        let lower = s.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "" | "non précisé" | "non precise" | "inconnu" | "n/a" | "-" | "?"
-        ) {
+        let joined: String = match v {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .filter_map(|x| x.as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        let s = joined.trim();
+        if is_unknown_placeholder(s) {
             String::new()
         } else {
             s.replace("\\n", "\n")
@@ -1814,67 +1971,43 @@ pub fn normalize_propose_issue_args(args: &mut Value, fallback_original_request:
         }
     }
 
-    fn clean_list(v: Option<&Value>, max_items: usize) -> Vec<String> {
-        let mut out = Vec::new();
-        let Some(val) = v else { return out };
-        let raw_items: Vec<String> = match val {
-            Value::Array(arr) => arr
-                .iter()
-                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
-                .collect(),
-            Value::String(s) => vec![s.trim().to_string()],
-            _ => Vec::new(),
-        };
-        for item in raw_items {
-            let t = item.trim().trim_end_matches('.').trim();
-            if t.is_empty() || t == "[]" {
-                continue;
-            }
-            if t.starts_with("[\"") {
-                let candidate = if t.ends_with(']') {
-                    t.to_string()
-                } else {
-                    format!("{}]", t.trim_end_matches([',', ' ']))
-                };
-                if let Ok(Value::Array(parsed)) = serde_json::from_str::<Value>(&candidate) {
-                    for p in parsed {
-                        if let Some(ps) = p.as_str() {
-                            let c = ps.trim();
-                            if !c.is_empty() {
-                                out.push(c.to_string());
-                            }
-                        }
-                    }
-                    continue;
-                }
-            }
-            out.push(item.trim().to_string());
-        }
-        out.truncate(max_items);
-        out
-    }
-
     let Some(obj) = args.as_object_mut() else {
         return;
     };
 
-    // Ensure `priority` defaults cleanly when omitted by Qwen 4.
-    if obj
+    // Normalize `type` & `priority` case (Qwen 4 occasionally emits uppercase enums).
+    if let Some(raw_type) = obj.get("type").and_then(|v| v.as_str()) {
+        let lower = raw_type.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "bug" | "feature" | "improvement" | "question") {
+            obj.insert("type".into(), Value::String(lower));
+        }
+    }
+    let normalized_priority = obj
         .get("priority")
         .and_then(|v| v.as_str())
-        .map(|s| s.trim().is_empty())
-        .unwrap_or(true)
-    {
-        obj.insert("priority".into(), Value::String("medium".into()));
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "urgent" | "high" | "medium" | "low"))
+        .unwrap_or_else(|| "medium".to_string());
+    obj.insert("priority".into(), Value::String(normalized_priority));
+
+    // Normalize `tags` and `category` if sent as a bulleted/stringified list.
+    for list_key in ["tags", "category"] {
+        if obj.contains_key(list_key) {
+            let items = parse_string_list(obj.get(list_key), 12);
+            obj.insert(
+                list_key.into(),
+                Value::Array(items.into_iter().map(Value::String).collect()),
+            );
+        }
     }
 
     let impact = clean_str(obj.get("impact"));
     let exact_location = clean_str(obj.get("exact_location"));
-    let observed_facts = clean_list(obj.get("observed_facts"), 8);
-    let steps = clean_list(obj.get("steps"), 6);
-    let spec_rules = clean_list(obj.get("spec_rules"), 8);
-    let criteria = clean_list(obj.get("acceptance_criteria"), 6);
-    let verified = clean_list(obj.get("verified_context"), 8);
+    let observed_facts = parse_string_list(obj.get("observed_facts"), 8);
+    let steps = parse_string_list(obj.get("steps"), 6);
+    let spec_rules = parse_string_list(obj.get("spec_rules"), 8);
+    let criteria = parse_string_list(obj.get("acceptance_criteria"), 6);
+    let verified = parse_string_list(obj.get("verified_context"), 8);
 
     let mut current = clean_str(obj.get("current"));
     let expected = clean_str(obj.get("expected"));
@@ -1902,7 +2035,7 @@ pub fn normalize_propose_issue_args(args: &mut Value, fallback_original_request:
         blocks.push(head_lines.join("\n"));
     }
 
-    let open_questions = clean_list(obj.get("open_questions"), 2);
+    let open_questions = parse_string_list(obj.get("open_questions"), 2);
     if !open_questions.is_empty() {
         let mut q_lines = vec!["## À arbitrer".to_string()];
         for q in open_questions {
@@ -2079,34 +2212,19 @@ async fn exec_propose_issue(
     let issue_type = args
         .get("type")
         .and_then(|v| v.as_str())
-        .filter(|t| !t.trim().is_empty())
-        .map(|t| t.to_string())
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| matches!(t.as_str(), "bug" | "feature" | "improvement" | "question"))
         .unwrap_or_else(|| {
             infer_issue_type(&title, Some(description.as_str())).to_string()
         });
     let priority = args
         .get("priority")
         .and_then(|v| v.as_str())
-        .unwrap_or("medium")
-        .to_string();
-    let tags: Vec<String> = args
-        .get("tags")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|t| t.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    let category: Vec<String> = args
-        .get("category")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|c| c.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| matches!(p.as_str(), "urgent" | "high" | "medium" | "low"))
+        .unwrap_or_else(|| "medium".to_string());
+    let tags: Vec<String> = parse_string_list(args.get("tags"), 12);
+    let category: Vec<String> = parse_string_list(args.get("category"), 12);
 
     let proposal = json!({
         "project_id": project_id_str,
@@ -2246,9 +2364,7 @@ async fn exec_propose_bulk_update(
     org_ids: &[String],
     args: &Value,
 ) -> Result<ToolResult, String> {
-    let updates = args
-        .get("updates")
-        .and_then(|v| v.as_array())
+    let updates = parse_json_array_value(args.get("updates"))
         .ok_or_else(|| "updates must be an array".to_string())?;
 
     let mut rows: Vec<Value> = Vec::new();
@@ -4033,37 +4149,29 @@ async fn create_issue_real(
     let inferred_type = args
         .get("type")
         .and_then(|v| v.as_str())
-        .filter(|t| !t.trim().is_empty())
-        .map(|t| t.to_string())
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| matches!(t.as_str(), "bug" | "feature" | "improvement" | "question"))
         .unwrap_or_else(|| infer_issue_type(title, description).to_string());
     let issue_type = inferred_type.as_str();
-    let priority = args.get("priority").and_then(|v| v.as_str());
-    let category: Vec<String> = args
-        .get("category")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-    let tags: Vec<String> = args
-        .get("tags")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
+    let normalized_priority = args
+        .get("priority")
+        .and_then(|v| v.as_str())
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| matches!(p.as_str(), "urgent" | "high" | "medium" | "low"));
+    let priority = normalized_priority.as_deref();
+    let category: Vec<String> = parse_string_list(args.get("category"), 12);
+    let tags: Vec<String> = parse_string_list(args.get("tags"), 12);
 
     // Attachments coming from an approved proposal card (finalValues.attachments).
     // These MUST be persisted: dropping them silently is how uploaded files ended up
     // orphaned in S3 while the issue was created with zero attachments.
-    let mut attachments_json = args
-        .get("attachments")
-        .cloned()
-        .unwrap_or_else(|| Value::Array(vec![]));
+    let mut attachments_json = match parse_json_array_value(args.get("attachments")) {
+        Some(arr) => Value::Array(arr),
+        None => args
+            .get("attachments")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(vec![])),
+    };
     let attachments_in = attachments_json.as_array().map(|a| a.len()).unwrap_or(0);
 
     if attachments_in > 0 {
@@ -4363,7 +4471,7 @@ async fn bulk_update_issues_real(
     _user_id: &str,
     args: &Value,
 ) -> Result<ToolResult, String> {
-    let updates = args.get("updates").and_then(|v| v.as_array())
+    let updates = parse_json_array_value(args.get("updates"))
         .ok_or_else(|| "bulk_update_issues requires 'updates' as an array. Each element must have 'issue_id' (UUID or display_id like 'HLM-42') and at least one field to change (status, priority, tags, or category).".to_string())?;
 
     let mut updated_count: usize = 0;
@@ -4380,17 +4488,14 @@ async fn bulk_update_issues_real(
 
         let new_status = item.get("status").and_then(|v| v.as_str());
         let new_priority = item.get("priority").and_then(|v| v.as_str());
-        let new_tags: Option<Vec<String>> = item.get("tags").and_then(|v| v.as_array()).map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        });
-        let new_category: Option<Vec<String>> =
-            item.get("category").and_then(|v| v.as_array()).map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect()
-            });
+        let new_tags: Option<Vec<String>> = item
+            .get("tags")
+            .filter(|v| !v.is_null())
+            .map(|v| parse_string_list(Some(v), 12));
+        let new_category: Option<Vec<String>> = item
+            .get("category")
+            .filter(|v| !v.is_null())
+            .map(|v| parse_string_list(Some(v), 12));
 
         // Embedded org check in UPDATE — skip if issue doesn't belong to org
         let result: Option<(String, String, Option<String>)> = sqlx::query_as(
@@ -6180,5 +6285,28 @@ mod propose_issue_tests {
         normalize_propose_issue_args(&mut args, None);
         assert_eq!(args["priority"], "high");
         assert_eq!(args["description"], "Free-form markdown body");
+    }
+
+    #[test]
+    fn repairs_bulleted_strings_uppercase_enums_and_stringified_tags() {
+        let mut args = json!({
+            "title": "Organigramme : ajouter le métier « Orthodontiste »",
+            "type": "FEATURE",
+            "priority": "URGENT",
+            "current": "L'onglet Métiers ne propose pas « Orthodontiste ».",
+            "expected": ["Afficher « Orthodontiste » dans la liste.", "Permettre son attribution."],
+            "acceptance_criteria": "- [ ] « Orthodontiste » apparaît dans la liste.\n- [ ] Le métier peut être attribué à un membre.",
+            "open_questions": "1. Faut-il un code RPPS ?\n2. Visible par défaut ?",
+            "tags": "- rh\n- organigramme"
+        });
+        normalize_propose_issue_args(&mut args, None);
+        assert_eq!(args["type"], "feature");
+        assert_eq!(args["priority"], "urgent");
+        assert_eq!(args["tags"], json!(["rh", "organigramme"]));
+        let desc = args["description"].as_str().expect("description");
+        assert!(desc.contains("**Attendu**\nAfficher « Orthodontiste » dans la liste.\nPermettre son attribution."));
+        assert!(desc.contains("## À arbitrer\n- Faut-il un code RPPS ?\n- Visible par défaut ?"));
+        assert!(desc.contains("- [ ] « Orthodontiste » apparaît dans la liste.\n- [ ] Le métier peut être attribué à un membre."));
+        assert!(!desc.contains("- [ ] - "));
     }
 }
