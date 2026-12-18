@@ -161,7 +161,7 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
         // ── 2. propose_issue ─────────────────────────────────────────────
         tool(
             "propose_issue",
-            "Propose creating a new issue (required before create_issue; do not call create_issue directly). Fill the structured 2-layer fields (`current`, `expected`, `open_questions`, `exact_location`, `observed_facts`/`steps` for bugs or `spec_rules` for features/improvements, `acceptance_criteria`, `impact`): the server composes one clean Markdown `description` (Layer 0 scannable in <10s + `## Détails` folded for the dev agent). After approval, call `create_issue` with `finalValues` verbatim.",
+            "Propose creating a new issue (required before create_issue; do not call create_issue directly). ALWAYS fill `current` (Constaté) AND `expected` (Attendu) for every type (bug, feature, improvement, question), plus the Layer 1 dev dossier (`exact_location`, `observed_facts`/`steps`, `spec_rules`, `acceptance_criteria`, `verified_context`, `impact`, `original_request`): the server composes one clean Markdown `description` (Layer 0 Constaté + Attendu + `## Détails` folded for the implementing dev/LLM with `### Demande initiale` at the end). After approval, call `create_issue` with `finalValues` verbatim.",
             json!({
                 "type": "OBJECT",
                 "properties": {
@@ -169,21 +169,22 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
                     "title": {"type": "STRING", "description": "Short factual title (<= 85 chars): 'Screen : exact fact'. No [BUG] prefix, no patient PII."},
                     "type": {"type": "STRING", "enum": ["bug", "feature", "improvement", "question"], "description": "Always decide, never default. bug = existing broken behavior. feature = new capability. improvement = works but should be better. question = decision/investigation needed."},
                     "priority": {"type": "STRING", "enum": ["urgent", "high", "medium", "low"], "description": "urgent = prod broken, high = blocking work, medium = normal, low = nice-to-have."},
-                    "current": {"type": "STRING", "description": "Layer 0 (1 short sentence <= 150 chars): Observed behavior (bug) or Today's state (feature/improvement)."},
-                    "expected": {"type": "STRING", "description": "Layer 0 (1 short sentence <= 150 chars): Expected behavior (bug) or Desired outcome (feature/improvement)."},
-                    "open_questions": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Layer 0: 0 to 2 blocking decisions max. Leave empty [] if clear."},
-                    "exact_location": {"type": "STRING", "description": "Layer 1 (dev): exact route/URL, screen, tab, modal, or non-PII record/quote id."},
-                    "observed_facts": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Layer 1 (bug): exact UI labels in quotes, observed values, recurrence, workaround."},
+                    "current": {"type": "STRING", "description": "REQUIRED for EVERY type (including feature/improvement). Layer 0 Constaté (concise, 1-2 short sentences or newline-separated points): what happens, fails, or blocks today."},
+                    "expected": {"type": "STRING", "description": "REQUIRED. Layer 0 Attendu (concise, 1-2 short sentences or newline-separated points with \\n if >1 point): exact desired behavior/outcome."},
+                    "open_questions": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Layer 0: 0 to 2 unresolved blocking decisions ONLY if still open after the single optional interview round. Empty [] if clear."},
+                    "exact_location": {"type": "STRING", "description": "Layer 1 (dev): exact route/URL, screen, tab, modal, or non-PII record/order/quote id."},
+                    "observed_facts": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Layer 1 (dev): concrete captured facts — exact IDs, amounts, statuses, UI labels in quotes, error codes, recurrence, workaround."},
                     "steps": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Layer 1 (bug): concrete reproduction steps when known."},
-                    "spec_rules": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Layer 1 (feature/improvement): business rules, scope, defaults, thresholds, edge cases."},
+                    "spec_rules": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Layer 1 (feature/improvement): business rules, scope, defaults, thresholds, edge cases and interview decisions."},
                     "acceptance_criteria": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Layer 1 (all types): 2 to 4 concrete, testable completion criteria."},
-                    "verified_context": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Layer 1: facts confirmed from tools, docs or attachments (never guesses)."},
+                    "verified_context": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Layer 1 (dev): ALL facts confirmed from tools, DB queries, docs or attachments (IDs, routes, payloads, hypotheses) so the implementing LLM has full context."},
                     "impact": {"type": "STRING", "description": "Only if expressed or critical. Never 'Non précisé'."},
+                    "original_request": {"type": "STRING", "description": "Verbatim or faithful quote of the user's initial request + key precision answers, placed at the end of `## Détails`."},
                     "description": {"type": "STRING", "description": "Optional fallback Markdown if structured fields are not provided."},
                     "tags": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Free-form labels for grouping, e.g. ['auth', 'ux']."},
                     "category": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Technical domains: FRONT, BACK, API, DB, INFRA, UX, DEVOPS."}
                 },
-                "required": ["project_id", "title", "type"]
+                "required": ["project_id", "title", "type", "current", "expected"]
             }),
         ),
         // ── 3. create_issue ──────────────────────────────────────────────
@@ -1763,7 +1764,7 @@ async fn list_project_prefixes(pool: &PgPool, org_ids: &[String]) -> Vec<String>
 /// compose the single unified 2-layer Markdown `description` from structured
 /// `propose_issue` fields. Leaves legacy free-form `description` untouched when
 /// structured fields are absent.
-pub fn normalize_propose_issue_args(args: &mut Value) {
+pub fn normalize_propose_issue_args(args: &mut Value, fallback_original_request: Option<&str>) {
     fn clean_str(v: Option<&Value>) -> String {
         let s = v.and_then(|x| x.as_str()).unwrap_or("").trim();
         let lower = s.to_ascii_lowercase();
@@ -1774,6 +1775,42 @@ pub fn normalize_propose_issue_args(args: &mut Value) {
             String::new()
         } else {
             s.replace("\\n", "\n")
+                .replace("\r\n", "\n")
+                .lines()
+                .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+    }
+
+    fn format_contrast_block(label: &str, text: &str) -> String {
+        // Also split inline numbered lists ("1. Foo 2. Bar") onto separate lines.
+        let mut lines: Vec<String> = text
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.len() == 1 && lines[0].starts_with("1. ") && lines[0].contains(" 2. ") {
+            let mut split_items: Vec<String> = Vec::new();
+            let mut rest = lines[0].as_str();
+            let mut next_num = 2usize;
+            while let Some(idx) = rest.find(&format!(" {}. ", next_num)) {
+                split_items.push(rest[..idx].trim().to_string());
+                rest = rest[idx + 1..].trim();
+                next_num += 1;
+            }
+            if !rest.is_empty() {
+                split_items.push(rest.to_string());
+            }
+            if split_items.len() > 1 {
+                lines = split_items;
+            }
+        }
+        if lines.len() <= 1 {
+            format!("**{}** — {}", label, lines.first().map(|s| s.as_str()).unwrap_or(""))
+        } else {
+            format!("**{}**\n{}", label, lines.join("\n"))
         }
     }
 
@@ -1831,33 +1868,35 @@ pub fn normalize_propose_issue_args(args: &mut Value) {
         obj.insert("priority".into(), Value::String("medium".into()));
     }
 
-    let current = clean_str(obj.get("current"));
+    let impact = clean_str(obj.get("impact"));
+    let exact_location = clean_str(obj.get("exact_location"));
+    let observed_facts = clean_list(obj.get("observed_facts"), 8);
+    let steps = clean_list(obj.get("steps"), 6);
+    let spec_rules = clean_list(obj.get("spec_rules"), 8);
+    let criteria = clean_list(obj.get("acceptance_criteria"), 6);
+    let verified = clean_list(obj.get("verified_context"), 8);
+
+    let mut current = clean_str(obj.get("current"));
     let expected = clean_str(obj.get("expected"));
     if current.is_empty() && expected.is_empty() {
         return;
     }
-
-    let issue_type = obj
-        .get("type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("improvement");
-    let is_bug = issue_type == "bug";
+    // Guarantee `Constaté` is present even if a model omitted `current` on a feature.
+    if current.is_empty() {
+        if !impact.is_empty() {
+            current = impact.clone();
+        } else if let Some(first_fact) = observed_facts.first() {
+            current = first_fact.clone();
+        }
+    }
 
     let mut blocks: Vec<String> = Vec::new();
     let mut head_lines: Vec<String> = Vec::new();
     if !current.is_empty() {
-        head_lines.push(format!(
-            "**{}** — {}",
-            if is_bug { "Constaté" } else { "Aujourd’hui" },
-            current
-        ));
+        head_lines.push(format_contrast_block("Constaté", &current));
     }
     if !expected.is_empty() {
-        head_lines.push(format!(
-            "**{}** — {}",
-            if is_bug { "Attendu" } else { "Souhaité" },
-            expected
-        ));
+        head_lines.push(format_contrast_block("Attendu", &expected));
     }
     if !head_lines.is_empty() {
         blocks.push(head_lines.join("\n"));
@@ -1872,14 +1911,6 @@ pub fn normalize_propose_issue_args(args: &mut Value) {
         blocks.push(q_lines.join("\n"));
     }
 
-    let impact = clean_str(obj.get("impact"));
-    let exact_location = clean_str(obj.get("exact_location"));
-    let observed_facts = clean_list(obj.get("observed_facts"), 6);
-    let steps = clean_list(obj.get("steps"), 5);
-    let spec_rules = clean_list(obj.get("spec_rules"), 8);
-    let criteria = clean_list(obj.get("acceptance_criteria"), 5);
-    let verified = clean_list(obj.get("verified_context"), 4);
-
     let mut detail_parts: Vec<String> = Vec::new();
     if !impact.is_empty() {
         detail_parts.push(format!("**Impact** — {}", impact));
@@ -1888,7 +1919,7 @@ pub fn normalize_propose_issue_args(args: &mut Value) {
         detail_parts.push(format!("**Emplacement** — {}", exact_location));
     }
     if !observed_facts.is_empty() {
-        let mut sec = vec!["### Faits observés".to_string()];
+        let mut sec = vec!["### Faits & données captées".to_string()];
         sec.extend(observed_facts.into_iter().map(|f| format!("- {}", f)));
         detail_parts.push(sec.join("\n"));
     }
@@ -1916,6 +1947,20 @@ pub fn normalize_propose_issue_args(args: &mut Value) {
         let mut sec = vec!["### Contexte vérifié".to_string()];
         sec.extend(verified.into_iter().map(|v| format!("- {}", v)));
         detail_parts.push(sec.join("\n"));
+    }
+
+    let explicit_original = clean_str(obj.get("original_request"));
+    let original_request = if !explicit_original.is_empty() {
+        explicit_original
+    } else {
+        fallback_original_request
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_default()
+    };
+    if !original_request.is_empty() {
+        detail_parts.push(format!("### Demande initiale\n{}", original_request));
     }
 
     if !detail_parts.is_empty() {
@@ -6095,7 +6140,7 @@ mod propose_issue_tests {
             "acceptance_criteria": ["L'export CSV renvoie 200 avec toutes les lignes."]
         });
 
-        normalize_propose_issue_args(&mut args);
+        normalize_propose_issue_args(&mut args, Some("L'export CSV plante en 500 sur HLM."));
 
         assert_eq!(args["priority"], "medium");
         let desc = args["description"].as_str().expect("description");
@@ -6108,6 +6153,21 @@ mod propose_issue_tests {
         assert!(desc.contains("1. Ouvrir /projects/HLM"));
         assert!(desc.contains("2. Cliquer sur Exporter CSV"));
         assert!(desc.contains("- [ ] L'export CSV renvoie 200 avec toutes les lignes."));
+        assert!(desc.contains("### Demande initiale\nL'export CSV plante en 500 sur HLM."));
+    }
+
+    #[test]
+    fn splits_inline_numbered_points_and_fills_missing_current_from_impact() {
+        let mut args = json!({
+            "title": "Facturation partielle PHILOE-100142",
+            "type": "feature",
+            "expected": "1. Permettre une première facture partielle. 2. Conserver le reliquat.",
+            "impact": "Bloque l'émission immédiate de la facture B2B."
+        });
+        normalize_propose_issue_args(&mut args, None);
+        let desc = args["description"].as_str().expect("description");
+        assert!(desc.contains("**Constaté** — Bloque l'émission immédiate de la facture B2B."));
+        assert!(desc.contains("**Attendu**\n1. Permettre une première facture partielle.\n2. Conserver le reliquat."));
     }
 
     #[test]
@@ -6117,7 +6177,7 @@ mod propose_issue_tests {
             "priority": "high",
             "description": "Free-form markdown body"
         });
-        normalize_propose_issue_args(&mut args);
+        normalize_propose_issue_args(&mut args, None);
         assert_eq!(args["priority"], "high");
         assert_eq!(args["description"], "Free-form markdown body");
     }

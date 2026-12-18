@@ -22,7 +22,7 @@ import { cn, timeAgo } from '@/lib/utils';
 import { evaluateIssueSla } from '@/lib/sla';
 import { NotionEditor } from '@/components/shared/NotionEditor';
 import { MarkdownRenderer } from '@/components/shared/MarkdownRenderer';
-import { parseTicketMarkdown } from '@/lib/ticket-markdown';
+import { parseTicketMarkdown, splitTicketPoints } from '@/lib/ticket-markdown';
 import { ActivityTimeline } from '@/components/issues/ActivityTimeline';
 import { creatorIdentity } from '@/lib/creator';
 import { StatusTime } from '@/components/issues/StatusTime';
@@ -1135,6 +1135,42 @@ function isHtmlDescription(text: string | null): boolean {
   return (text || '').trim().startsWith('<');
 }
 
+function TicketPointsBody({ text, muted = false }: { text: string; muted?: boolean }) {
+  const { items, ordered } = splitTicketPoints(text);
+  const textClass = muted ? 'text-secondary' : 'text-primary';
+  if (items.length <= 1) {
+    return (
+      <p className={cn('text-[12.5px] font-normal leading-[1.5] whitespace-pre-line', textClass)}>
+        {items[0] ?? text}
+      </p>
+    );
+  }
+  return (
+    <ul className="space-y-1">
+      {items.map((item, idx) => (
+        <li
+          key={idx}
+          className={cn(
+            'grid grid-cols-[16px_1fr] gap-1.5 items-baseline text-[12.5px] font-normal leading-[1.5]',
+            textClass,
+          )}
+        >
+          <span
+            className={
+              ordered
+                ? 'font-mono text-[11px] text-muted tabular-nums'
+                : 'text-muted/70 text-center text-[12px]'
+            }
+          >
+            {ordered ? `${idx + 1}.` : '•'}
+          </span>
+          <span>{item}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 function StructuredDescription({ content }: { content: string }) {
   const parsed = useMemo(() => parseTicketMarkdown(content), [content]);
 
@@ -1147,23 +1183,23 @@ function StructuredDescription({ content }: { content: string }) {
   }
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-2.5">
       {(parsed.currentText || parsed.expectedText) && (
-        <div className="rounded-lg border border-border bg-bg/50 px-3 py-2.5 space-y-1.5 text-[12px] leading-relaxed">
+        <div className="space-y-2.5">
           {parsed.currentText && (
-            <div className="grid grid-cols-[88px_1fr] gap-2">
-              <span className="text-[10px] font-medium uppercase tracking-wider text-muted pt-0.5">
+            <div className="border-l-2 border-border pl-3">
+              <div className="text-[10px] font-medium uppercase tracking-wider text-muted mb-0.5">
                 {parsed.currentLabel}
-              </span>
-              <span className="text-primary">{parsed.currentText}</span>
+              </div>
+              <TicketPointsBody text={parsed.currentText} muted />
             </div>
           )}
           {parsed.expectedText && (
-            <div className="grid grid-cols-[88px_1fr] gap-2">
-              <span className="text-[10px] font-medium uppercase tracking-wider text-emerald-400 pt-0.5">
+            <div className="border-l-2 border-accent pl-3">
+              <div className="text-[10px] font-medium uppercase tracking-wider text-accent mb-0.5">
                 {parsed.expectedLabel}
-              </span>
-              <span className="text-primary font-medium">{parsed.expectedText}</span>
+              </div>
+              <TicketPointsBody text={parsed.expectedText} />
             </div>
           )}
         </div>
@@ -1176,11 +1212,11 @@ function StructuredDescription({ content }: { content: string }) {
       )}
 
       {parsed.openQuestions.length > 0 && (
-        <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-[11px]">
-          <div className="text-[10px] font-medium uppercase tracking-wider text-amber-400 mb-1">
+        <div className="rounded-md border border-amber-500/25 bg-amber-500/5 px-2.5 py-1.5 text-[12px]">
+          <div className="text-[10px] font-medium uppercase tracking-wider text-amber-600 dark:text-amber-400 mb-0.5">
             À arbitrer ({parsed.openQuestions.length})
           </div>
-          <ul className="list-disc pl-4 space-y-0.5 text-secondary">
+          <ul className="list-disc pl-4 space-y-0.5 font-normal text-secondary">
             {parsed.openQuestions.map((q, idx) => (
               <li key={idx}>{q}</li>
             ))}
@@ -1188,54 +1224,49 @@ function StructuredDescription({ content }: { content: string }) {
         </div>
       )}
 
-      {parsed.detailsMarkdown && (
-        <details className="group rounded-lg border border-border bg-bg/30 overflow-hidden">
-          <summary
-            onDoubleClick={(e) => e.stopPropagation()}
-            className="flex items-center justify-between gap-2 px-3 py-2 text-[11px] font-medium text-secondary cursor-pointer select-none hover:bg-surface-hover/50 transition-colors list-none"
-          >
-            <span className="flex items-center gap-1.5">
-              <ChevronRight size={12} className="text-muted transition-transform group-open:rotate-90" />
-              Détails &amp; dossier dev
-            </span>
-            <span className="text-[10px] text-muted tabular-nums">
-              {parsed.detailsCount} {parsed.detailsCount > 1 ? 'points' : 'point'}
-            </span>
-          </summary>
-          <div className="border-t border-border px-3 py-2.5 issue-desc-prose [&_p]:whitespace-pre-line">
-            <MarkdownRenderer content={parsed.detailsMarkdown} />
-          </div>
-        </details>
+      {parsed.capturesMarkdown && (
+        <div className="issue-desc-prose [&_img]:max-w-full [&_img]:rounded-md [&_img]:border [&_img]:border-border [&_img]:my-1.5">
+          <MarkdownRenderer content={parsed.capturesMarkdown} />
+        </div>
       )}
 
-      {parsed.sourceMarkdown && (
-        <details className="group rounded-lg border border-border bg-bg/20 overflow-hidden">
-          <summary
-            onDoubleClick={(e) => e.stopPropagation()}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-[11px] text-muted cursor-pointer select-none hover:bg-surface-hover/50 transition-colors list-none"
-          >
-            <ChevronRight size={12} className="transition-transform group-open:rotate-90" />
-            Demande d’origine
-          </summary>
-          <div className="border-t border-border px-3 py-2 issue-desc-prose text-secondary [&_p]:whitespace-pre-line">
-            <MarkdownRenderer content={parsed.sourceMarkdown} />
-          </div>
-        </details>
-      )}
+      {(parsed.detailsMarkdown || parsed.contextMarkdown) && (
+        <div className="pt-1 border-t border-border divide-y divide-border">
+          {parsed.detailsMarkdown && (
+            <details className="group">
+              <summary
+                onDoubleClick={(e) => e.stopPropagation()}
+                className="flex items-center justify-between gap-2 py-2 px-0.5 text-[12px] font-medium text-secondary cursor-pointer select-none hover:text-primary transition-colors list-none [&::-webkit-details-marker]:hidden focus:outline-none focus-visible:ring-1 focus-visible:ring-accent/40 rounded-sm"
+              >
+                <span className="flex items-center gap-1.5">
+                  <ChevronRight size={12} className="text-muted transition-transform group-open:rotate-90" />
+                  Détails &amp; dossier dev
+                </span>
+                <span className="text-[11px] font-normal text-muted tabular-nums">
+                  {parsed.detailsCount} {parsed.detailsCount > 1 ? 'points' : 'point'}
+                </span>
+              </summary>
+              <div className="pb-2.5 pl-4 issue-desc-prose [&_p]:whitespace-pre-line">
+                <MarkdownRenderer content={parsed.detailsMarkdown} />
+              </div>
+            </details>
+          )}
 
-      {parsed.contextMarkdown && (
-        <details className="group rounded-lg border border-border bg-bg/20 overflow-hidden">
-          <summary
-            onDoubleClick={(e) => e.stopPropagation()}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-[11px] text-muted cursor-pointer select-none hover:bg-surface-hover/50 transition-colors list-none"
-          >
-            <ChevronRight size={12} className="transition-transform group-open:rotate-90" />
-            Contexte technique
-          </summary>
-          <div className="border-t border-border px-3 py-2 issue-desc-prose text-secondary [&_p]:whitespace-pre-line">
-            <MarkdownRenderer content={parsed.contextMarkdown} />
-          </div>
-        </details>
+          {parsed.contextMarkdown && (
+            <details className="group">
+              <summary
+                onDoubleClick={(e) => e.stopPropagation()}
+                className="flex items-center gap-1.5 py-1.5 px-0.5 text-[11.5px] font-normal text-muted cursor-pointer select-none hover:text-secondary transition-colors list-none [&::-webkit-details-marker]:hidden focus:outline-none focus-visible:ring-1 focus-visible:ring-accent/40 rounded-sm"
+              >
+                <ChevronRight size={12} className="transition-transform group-open:rotate-90" />
+                Contexte technique
+              </summary>
+              <div className="pb-2 pl-4 issue-desc-prose text-secondary [&_p]:whitespace-pre-line">
+                <MarkdownRenderer content={parsed.contextMarkdown} />
+              </div>
+            </details>
+          )}
+        </div>
       )}
     </div>
   );

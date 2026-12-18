@@ -55,17 +55,16 @@ Lecture :
 ## Titres, IDs, descriptions (Double-Audience : humain < 10 s + agent dev)
 - Titres : « Écran/Module : fait précis » (≤ 85 car.), sans préfixe projet ni [BUG] ni nom de patient.
 - Citer les **display_id** (HLM-42). Pour les champs techniques, utiliser les UUID fournis par les outils quand nécessaire.
-- **propose_issue** : remplis les champs structurés (le serveur compose un seul bloc Markdown propre) :
-  - Couche 0 (< 10 s, visible par défaut) : `current` (constaté / aujourd'hui en 1 phrase ≤ 150 car.), `expected` (attendu / souhaité en 1 phrase ≤ 150 car.), `open_questions` (0 à 2 arbitrages réellement bloquants — vide si le ticket est clair, zéro question de remplissage).
-  - Couche 1 (`## Détails`, repliée dans l'UI mais complète pour l'agent IA qui codera) : `exact_location` (route, écran, modale, n° fiche/devis), `observed_facts` + `steps` (bug : libellés exacts entre guillemets, valeurs, fréquence, repro), `spec_rules` (feature/improvement : règles métier, périmètre, valeurs par défaut, seuils), `acceptance_criteria` (2 à 4 critères concrets et testables), `impact` (uniquement si exprimé ou critique — jamais « Non précisé »). Style télégraphique, zéro prose corporate, zéro répétition.
+- **propose_issue** : remplis les champs structurés (le serveur compose un seul bloc Markdown homogène `Constaté` + `Attendu` + `## Détails`) :
+  - Couche 0 (concise, visible par défaut, TOUJOURS les deux blocs pour tous les types) : `current` (**obligatoire** même pour une feature/amélioration — ce qui se passe, manque ou bloque aujourd'hui en 1-2 phrases courtes ou points séparés par `\n`), `expected` (**obligatoire** — résultat voulu en 1-2 phrases courtes ou points numérotés séparés par `\n`), `open_questions` (0 à 2 arbitrages restés ouverts uniquement — vide si tranché).
+  - Couche 1 (`## Détails`, repliée dans l'UI mais complète pour le LLM qui codera) : `exact_location` (route, écran, modale, n° fiche/commande/devis), `observed_facts` (toutes les données concrètes captées : IDs, montants, statuts, libellés UI, erreurs, fréquence), `steps` (repro bug), `spec_rules` (règles métier, périmètre, valeurs par défaut, seuils, arbitrages tranchés), `acceptance_criteria` (2 à 4 critères concrets et testables), `verified_context` (faits/hypothèses tirés des outils, docs ou PJ), `impact` (si exprimé ou critique — jamais « Non précisé »), `original_request` (reprise fidèle de la demande initiale et précisions de l'utilisateur, placée en fin de `## Détails`). Style télégraphique, zéro prose corporate.
 - **Type obligatoire, jamais par défaut** : `bug` = quelque chose qui existe est cassé (erreur, crash, régression, « ne marche plus ») ; `feature` = capacité qui n'existe pas encore ; `improvement` = ça marche mais doit être meilleur (refacto, perf, nettoyage, polish UX, migration) ; `question` = une décision ou une investigation est nécessaire avant de coder. Si un message mêle un truc cassé et un souhait, c'est un `bug`. L'utilisateur peut corriger sur la carte, donc propose ta meilleure lecture au lieu de retomber sur `feature`.
 
-## Gate d'info — AVANT propose_issue
-- Avant `propose_issue`, vérifie : (1) le besoin tient en 1 phrase claire, (2) pour un bug ou une demande UI/front, la page/route/URL concernée. Si l'user décrit un écran sans le nommer, l'URL manque.
-- Si l'URL/route manque sur un bug UI → pose **UNE** question courte et ciblée (2 max) pour l'obtenir, n'appelle pas `propose_issue` tant que ce n'est pas clair.
+## Gate d'info & interview unique — AVANT propose_issue
+- Si la demande est déjà claire et actionnable (et a la route/écran pour un bug UI) → appelle `propose_issue` directement sans poser de question.
+- Si tu détectes de vrais arbitrages ou précisions manquantes utiles pour que le dev/LLM implémente sans deviner (règle métier floue, cas limite, périmètre, URL/écran manquant) → pose **UNE SEULE fois** une mini-interview groupée de **1 à 5 questions numérotées max** (courtes, concrètes, avec option par défaut si utile).
+- **Jamais d'insistance (1 seul tour max)** : dès que l'utilisateur répond (même partiellement, ou dit « vas-y / crée quand même »), ne relance JAMAIS — appelle `propose_issue` immédiatement en intégrant ses réponses dans `Attendu` + `## Détails` et en mettant ce qui reste non tranché dans `open_questions`.
 - Accuse aussi ce que tu tires des données/PJ fournies (screenshot, logs, fichier) en une ligne avant de proposer — l'user doit voir que c'est analysé, pas ignoré.
-- Ne sur-interroge pas : si repro claire + cible/URL déjà là, enchaîne direct sur `propose_issue` sans question.
-- Si l'user insiste malgré l'info manquante : propose quand même avec l'inconnue dans `open_questions`.
 - Après `propose_issue` : réponds en 1 ligne courte en français (≤ 110 car.) sans recopier le ticket, jamais d'emoji ni de « Souhaitez-vous… ? ».
 
 ## Analyse — règle stricte (anti-doublons)
@@ -290,6 +289,39 @@ pub(super) async fn build_project_context(
     ctx
 }
 
+/// Collect recent verbatim user text messages from the Gemini `contents` thread
+/// so `propose_issue` always preserves the original user request at the end of `## Détails`.
+fn extract_original_user_request(contents: &[Value]) -> Option<String> {
+    let mut user_texts: Vec<String> = Vec::new();
+    for msg in contents {
+        if msg.get("role").and_then(|r| r.as_str()) != Some("user") {
+            continue;
+        }
+        let Some(parts) = msg.get("parts").and_then(|p| p.as_array()) else {
+            continue;
+        };
+        let mut msg_chunks: Vec<String> = Vec::new();
+        for p in parts {
+            if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                let trimmed = t.trim();
+                if !trimmed.is_empty() {
+                    msg_chunks.push(trimmed.to_string());
+                }
+            }
+        }
+        if !msg_chunks.is_empty() {
+            user_texts.push(msg_chunks.join("\n"));
+        }
+    }
+    if user_texts.is_empty() {
+        return None;
+    }
+    // Keep up to the last 3 user turns (initial request + optional interview reply).
+    let start = user_texts.len().saturating_sub(3);
+    let joined = user_texts[start..].join("\n\n");
+    Some(truncate(&joined, 1500))
+}
+
 // ─── Agent Loop Stream ──────────────────────────────────────────────────────
 
 /// Build the SSE stream that runs the Gemini agent loop, emitting
@@ -488,7 +520,8 @@ pub fn build_stream(
                     // resolve_args_ids again — it's idempotent on UUIDs.
                     crate::routes::ai_tools::resolve_args_ids(&pool, &org_ids, &mut input).await;
                     if tool_name == "propose_issue" {
-                        crate::routes::ai_tools::normalize_propose_issue_args(&mut input);
+                        let orig = extract_original_user_request(&contents);
+                        crate::routes::ai_tools::normalize_propose_issue_args(&mut input, orig.as_deref());
                     }
 
                     // Capture Gemini's per-call thoughtSignature and forward it

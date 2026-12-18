@@ -17,7 +17,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { MarkdownRenderer } from '@/components/shared/MarkdownRenderer';
-import { parseTicketMarkdown } from '@/lib/ticket-markdown';
+import { parseTicketMarkdown, splitTicketPoints } from '@/lib/ticket-markdown';
 import type { DynamicToolUIPart } from 'ai';
 import { IssueProposalAttachments, type ProposalAttachment } from './IssueProposalAttachments';
 
@@ -73,6 +73,42 @@ const TYPE_STYLE: Record<string, string> = {
 function shortOrg(orgId: string): string {
   if (orgId.startsWith('org_')) return orgId.slice(4, 10);
   return orgId.slice(0, 8);
+}
+
+function ProposalPoints({ text, muted = false }: { text: string; muted?: boolean }) {
+  const { items, ordered } = splitTicketPoints(text);
+  const cls = muted ? 'text-secondary' : 'text-primary';
+  if (items.length <= 1) {
+    return (
+      <p className={cn('text-[12px] font-normal leading-[1.45] whitespace-pre-line', cls)}>
+        {items[0] ?? text}
+      </p>
+    );
+  }
+  return (
+    <ul className="space-y-0.5">
+      {items.map((item, idx) => (
+        <li
+          key={idx}
+          className={cn(
+            'grid grid-cols-[15px_1fr] gap-1 items-baseline text-[12px] font-normal leading-[1.45]',
+            cls,
+          )}
+        >
+          <span
+            className={
+              ordered
+                ? 'font-mono text-[10.5px] text-muted tabular-nums'
+                : 'text-muted/70 text-center text-[11px]'
+            }
+          >
+            {ordered ? `${idx + 1}.` : '•'}
+          </span>
+          <span>{item}</span>
+        </li>
+      ))}
+    </ul>
+  );
 }
 
 export default function IssueProposal({ part, addToolOutput, inBatch }: IssueProposalProps) {
@@ -265,43 +301,40 @@ export default function IssueProposal({ part, addToolOutput, inBatch }: IssuePro
               {title}
             </button>
 
-            {/* Layer 0: Scannable contrast (< 10 s) */}
+            {/* Layer 0: Direction A (Editorial Linear, compact left rail) */}
             {parsed.isStructured && (parsed.currentText || parsed.expectedText) ? (
-              <div className="rounded-lg border border-border overflow-hidden text-[12px]">
+              <div className="space-y-2">
                 {parsed.currentText && (
-                  <div className="grid grid-cols-[84px_1fr] gap-2 px-3 py-2 bg-surface-hover/40">
-                    <span className={cn(
-                      'text-[10px] font-semibold uppercase tracking-wide pt-0.5',
-                      type === 'bug' ? 'text-red-500' : 'text-muted',
-                    )}>
+                  <div className="border-l-2 border-border pl-2.5">
+                    <div className="text-[10px] font-medium uppercase tracking-wider text-muted mb-0.5">
                       {parsed.currentLabel}
-                    </span>
-                    <span className="text-primary leading-relaxed">{parsed.currentText}</span>
+                    </div>
+                    <ProposalPoints text={parsed.currentText} muted />
                   </div>
                 )}
                 {parsed.expectedText && (
-                  <div className="grid grid-cols-[84px_1fr] gap-2 px-3 py-2 border-t border-border/70 bg-surface">
-                    <span className="text-[10px] font-semibold uppercase tracking-wide text-emerald-500 pt-0.5">
+                  <div className="border-l-2 border-accent pl-2.5">
+                    <div className="text-[10px] font-medium uppercase tracking-wider text-accent mb-0.5">
                       {parsed.expectedLabel}
-                    </span>
-                    <span className="text-primary leading-relaxed">{parsed.expectedText}</span>
+                    </div>
+                    <ProposalPoints text={parsed.expectedText} />
                   </div>
                 )}
               </div>
             ) : description.trim() ? (
-              <div className="rounded-lg border border-border/80 bg-surface-hover/25 px-3 py-2 text-[12px]">
+              <div className="text-[12px] font-normal text-primary">
                 <MarkdownRenderer content={description} />
               </div>
             ) : null}
 
             {/* Blocking open questions (only when present) */}
             {parsed.openQuestions.length > 0 && (
-              <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11.5px]">
-                <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wide text-amber-500 mb-1">
+              <div className="rounded-md border border-amber-500/25 bg-amber-500/5 px-2.5 py-1.5 text-[11.5px]">
+                <div className="flex items-center gap-1.5 text-[10px] font-medium uppercase tracking-wider text-amber-600 dark:text-amber-400 mb-0.5">
                   <AlertCircle size={11} />
                   <span>À arbitrer ({parsed.openQuestions.length})</span>
                 </div>
-                <ul className="list-disc pl-4 space-y-0.5 text-primary">
+                <ul className="list-disc pl-4 space-y-0.5 font-normal text-secondary">
                   {parsed.openQuestions.map((q, i) => (
                     <li key={i}>{q}</li>
                   ))}
@@ -309,20 +342,22 @@ export default function IssueProposal({ part, addToolOutput, inBatch }: IssuePro
               </div>
             )}
 
-            {/* Layer 1: Single collapsible details block (same Markdown source of truth) */}
+            {/* Layer 1: Flat hairline details disclosure */}
             {parsed.detailsMarkdown && (
-              <details className="group rounded-lg border border-border bg-surface-hover/25 overflow-hidden">
-                <summary className="flex items-center gap-1.5 px-3 py-2 text-[11.5px] font-medium text-secondary cursor-pointer select-none list-none hover:text-primary transition-colors">
-                  <ChevronRight size={13} className="text-muted transition-transform group-open:rotate-90 shrink-0" />
-                  <span>Détails &amp; dossier dev</span>
-                  <span className="ml-auto text-[10px] text-muted tabular-nums">
-                    {parsed.detailsCount} élément{parsed.detailsCount > 1 ? 's' : ''}
-                  </span>
-                </summary>
-                <div className="border-t border-border px-3 py-2.5 bg-surface">
-                  <MarkdownRenderer content={parsed.detailsMarkdown} />
-                </div>
-              </details>
+              <div className="border-t border-border">
+                <details className="group">
+                  <summary className="flex items-center gap-1.5 py-1.5 px-0.5 text-[11.5px] font-medium text-secondary cursor-pointer select-none list-none [&::-webkit-details-marker]:hidden hover:text-primary transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-accent/40 rounded-sm">
+                    <ChevronRight size={12} className="text-muted transition-transform group-open:rotate-90 shrink-0" />
+                    <span>Détails &amp; dossier dev</span>
+                    <span className="ml-auto text-[10.5px] font-normal text-muted tabular-nums">
+                      {parsed.detailsCount} {parsed.detailsCount > 1 ? 'points' : 'point'}
+                    </span>
+                  </summary>
+                  <div className="pb-2 pl-4">
+                    <MarkdownRenderer content={parsed.detailsMarkdown} />
+                  </div>
+                </details>
+              </div>
             )}
           </>
         ) : (
