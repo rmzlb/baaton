@@ -330,6 +330,7 @@ pub fn build_stream(
     pool: PgPool,
     org_ids: Vec<String>,
     user_id: String,
+    responsible_user_id: String,
     user_display_name: Option<String>,
     project_ids: Vec<String>,
     mut contents: Vec<Value>,
@@ -609,6 +610,9 @@ pub fn build_stream(
                         tool = %tool_name,
                         "executing tool server-side"
                     );
+                    if !crate::org_access::stream_access_active(&pool, &responsible_user_id, &org_ids).await {
+                        return;
+                    }
                     match crate::routes::ai_tools::execute_tool(
                         &pool, &org_ids, &user_id, user_display_name.as_deref(), &tool_name, input,
                     )

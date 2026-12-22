@@ -63,7 +63,8 @@ pub async fn create_notification(
 ) {
     let result = sqlx::query(
         r#"INSERT INTO issue_notifications (user_id, org_id, type, issue_id, project_id, title, body)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)"#
+           SELECT $1, $2, $3, $4, $5, $6, $7
+           WHERE NOT EXISTS (SELECT 1 FROM org_member_suspensions WHERE user_id = $1 AND org_id = $2)"#
     )
     .bind(user_id)
     .bind(org_id)

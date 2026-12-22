@@ -18,7 +18,7 @@ use sqlx::PgPool;
 use crate::entitlement::{effective_plan, human_actor, is_super_admin_actor, quota_scope};
 use crate::middleware::AuthUser;
 use crate::routes::admin::plan_limits;
-use crate::routes::issues::fetch_user_org_ids;
+use crate::routes::issues::fetch_clerk_user_org_ids;
 
 /// What resource is being quota-checked
 #[derive(Debug, Clone, Copy)]
@@ -70,7 +70,7 @@ pub async fn enforce_quota(
     let (limit, current) = match kind {
         QuotaKind::Orgs => {
             let count = match human_actor(auth) {
-                Some(user_id) => fetch_user_org_ids(user_id).await.unwrap_or_default().len() as i64,
+                Some(user_id) => fetch_clerk_user_org_ids(user_id).await.unwrap_or_default().len() as i64,
                 None => 0,
             };
             (limits.org_limit, count)

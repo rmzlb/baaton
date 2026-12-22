@@ -24,6 +24,7 @@ mod entitlement;
 mod filter;
 mod github;
 mod middleware;
+mod org_access;
 mod models;
 mod notifyd;
 mod novu;
@@ -234,6 +235,7 @@ async fn main() -> anyhow::Result<()> {
             85,
             include_str!("../migrations/085_email_recap_unsubscribe.sql"),
         ),
+        (86, include_str!("../migrations/086_org_member_suspensions.sql")),
     ];
 
     for &(version, sql) in migrations {
@@ -252,6 +254,7 @@ async fn main() -> anyhow::Result<()> {
                         .await;
                     tracing::info!("Applied migration {}", version);
                 }
+                Err(e) if version == 86 => return Err(e.into()),
                 Err(e) => {
                     tracing::warn!(
                         "Migration {} failed (will retry on next restart): {}",

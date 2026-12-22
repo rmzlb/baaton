@@ -53,6 +53,17 @@ PSQL="psql postgres://user:pass@127.0.0.1:5432/baaton_test" \
 Needs bash, curl, jq, openssl and python3. The API applies the migrations at
 startup.
 
+## Organization access suspension
+
+Enable the versioned local authorization gate from the repository root:
+
+    git config --local core.hooksPath scripts/git-hooks
+
+On changes to suspension or authentication, the hook runs the real REST router
+against a disposable PostgreSQL database. Set `DATABASE_URL_TEST` with a
+loopback host (127.0.0.1 or ::1). The test only uses temporary tables and cached
+synthetic Clerk memberships; it never calls Clerk or production.
+
 ## Running the smoke script
 
 ```bash

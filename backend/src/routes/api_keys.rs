@@ -294,7 +294,7 @@ fn unique_org_ids(org_ids: &[String]) -> Vec<String> {
     unique
 }
 
-async fn fetch_manageable_org_ids(auth: &AuthUser) -> Vec<String> {
+async fn fetch_manageable_org_ids(pool: &PgPool, auth: &AuthUser) -> Vec<String> {
     // API keys have no Clerk membership to look up (`user_id` is
     // `apikey:<uuid>`), so their reach is the org scope resolved at
     // authentication time. Falling through to `fetch_user_org_ids` here would
@@ -305,7 +305,7 @@ async fn fetch_manageable_org_ids(auth: &AuthUser) -> Vec<String> {
         }
         return auth.org_id.iter().cloned().collect();
     }
-    match fetch_user_org_ids(&auth.user_id).await {
+    match fetch_user_org_ids(pool, &auth.user_id).await {
         Ok(ids) if !ids.is_empty() => ids,
         Ok(_) => auth.org_id.iter().cloned().collect(),
         Err(e) => {
@@ -323,10 +323,11 @@ fn apply_dynamic_scope_to_row(row: &mut ApiKeyRow, manageable_org_ids: &[String]
 }
 
 async fn resolve_requested_org_ids(
+    pool: &PgPool,
     auth: &AuthUser,
     requested_org_ids: &[String],
 ) -> Result<Vec<String>, (StatusCode, Json<serde_json::Value>)> {
-    let manageable_org_ids = fetch_manageable_org_ids(auth).await;
+    let manageable_org_ids = fetch_manageable_org_ids(pool, auth).await;
     let requested = if requested_org_ids.is_empty() {
         auth.org_id.iter().cloned().collect()
     } else {
@@ -469,7 +470,7 @@ pub async fn list(
 ) -> Result<Json<ApiResponse<Vec<ApiKeyRow>>>, (StatusCode, Json<serde_json::Value>)> {
     require_key_manager(&auth)?;
 
-    let manageable_org_ids = fetch_manageable_org_ids(&auth).await;
+    let manageable_org_ids = fetch_manageable_org_ids(&pool, &auth).await;
     let sql = format!(
         "{} WHERE (k.created_by = $1 OR (k.created_by IS NULL AND k.org_id = ANY($2))) AND {} ORDER BY k.created_at DESC",
         API_KEY_ROW_SELECT,
@@ -519,11 +520,11 @@ pub async fn create(
     validate_org_scope_mode(&body.org_scope_mode)
         .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error": e}))))?;
 
-    let manageable_org_ids = fetch_manageable_org_ids(&auth).await;
+    let manageable_org_ids = fetch_manageable_org_ids(&pool, &auth).await;
     let scoped_org_ids = if is_all_dynamic_scope(&body.org_scope_mode) {
         manageable_org_ids.clone()
     } else {
-        resolve_requested_org_ids(&auth, &body.org_ids).await?
+        resolve_requested_org_ids(&pool, &auth, &body.org_ids).await?
     };
     validate_project_scope(&pool, &body.project_ids, &scoped_org_ids).await?;
 
@@ -664,7 +665,7 @@ pub async fn update(
             .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error": e}))))?;
     }
 
-    let manageable_org_ids = fetch_manageable_org_ids(&auth).await;
+    let manageable_org_ids = fetch_manageable_org_ids(&pool, &auth).await;
     let existing_row = sqlx::query_as::<_, (String, String, Vec<Uuid>)>(
         "SELECT org_id, org_scope_mode, COALESCE(project_ids, '{}') as project_ids FROM api_keys \
          WHERE id = $1 AND (created_by = $2 OR (created_by IS NULL AND org_id = ANY($3)))",
@@ -697,7 +698,7 @@ pub async fn update(
         manageable_org_ids.clone()
     } else {
         match body.org_ids.as_ref() {
-            Some(org_ids) => resolve_requested_org_ids(&auth, org_ids).await?,
+            Some(org_ids) => resolve_requested_org_ids(&pool, &auth, org_ids).await?,
             None => {
                 let row = fetch_api_key_row(&pool, key_id).await?;
                 unique_org_ids(&row.org_ids)
@@ -798,7 +799,7 @@ pub async fn regenerate(
 ) -> Result<Json<ApiResponse<ApiKeyWithSecret>>, (StatusCode, Json<serde_json::Value>)> {
     require_key_manager(&auth)?;
 
-    let manageable_org_ids = fetch_manageable_org_ids(&auth).await;
+    let manageable_org_ids = fetch_manageable_org_ids(&pool, &auth).await;
     let (full_key, prefix, hash) = generate_api_key();
 
     // A project-limited caller cannot regenerate, and so obtain the secret of,
@@ -855,7 +856,7 @@ pub async fn remove(
 ) -> Result<Json<ApiResponse<()>>, (StatusCode, Json<serde_json::Value>)> {
     require_key_manager(&auth)?;
 
-    let manageable_org_ids = fetch_manageable_org_ids(&auth).await;
+    let manageable_org_ids = fetch_manageable_org_ids(&pool, &auth).await;
 
     let result = sqlx::query(&format!(
         "DELETE FROM api_keys WHERE id = $1 AND (created_by = $2 OR (created_by IS NULL AND org_id = ANY($3))) AND {}",

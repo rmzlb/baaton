@@ -40,7 +40,7 @@ pub async fn chat_handler(
         })?
         .to_string();
 
-    let org_ids: Vec<String> = match resolve_user_org_ids_from_auth(&auth).await {
+    let org_ids: Vec<String> = match resolve_user_org_ids_from_auth(&pool, &auth).await {
         Ok(ids) if !ids.is_empty() => ids,
         _ => {
             auth.org_id.as_ref().map(|id| vec![id.clone()]).unwrap_or_default()
@@ -115,10 +115,12 @@ pub async fn chat_handler(
     let approved_write_quota = convert::approved_write_quota(&messages);
     let contents = convert::ui_messages_to_gemini_contents(&messages);
 
+    let responsible_user_id = auth.responsible_user_id().to_string();
     let sse_stream = stream::build_stream(
-        pool,
-        org_ids,
+        pool.clone(),
+        org_ids.clone(),
         auth.user_id,
+        responsible_user_id.clone(),
         auth.display_name,
         body.project_ids,
         contents,
@@ -126,7 +128,9 @@ pub async fn chat_handler(
         api_key,
     );
 
-    let response = Sse::new(sse_stream)
+    let response = Sse::new(crate::org_access::guard_stream(
+        pool, responsible_user_id, org_ids, sse_stream,
+    ))
         .keep_alive(
             KeepAlive::new()
                 .interval(Duration::from_secs(15))

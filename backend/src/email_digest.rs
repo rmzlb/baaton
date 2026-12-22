@@ -275,12 +275,13 @@ pub trait Transport {
 
 /// Production transport: Clerk memberships (cached) and notifyd.
 pub struct Live {
+    pub pool: PgPool,
     pub notifyd: crate::notifyd::NotifydClient,
 }
 
 impl Transport for Live {
     async fn org_ids(&self, user_id: &str) -> Result<Vec<String>, String> {
-        crate::routes::issues::fetch_user_org_ids(user_id).await
+        crate::routes::issues::fetch_user_org_ids(&self.pool, user_id).await
     }
 
     async fn send(&self, body: serde_json::Value) -> Result<(), SendError> {
@@ -535,7 +536,7 @@ pub async fn run(
     public_url: String,
     api_url: String,
 ) {
-    let transport = Live { notifyd };
+    let transport = Live { pool: pool.clone(), notifyd };
     let mut interval = tokio::time::interval(TICK);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_purge: Option<DateTime<Utc>> = None;

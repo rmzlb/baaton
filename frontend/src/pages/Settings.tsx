@@ -1,6 +1,6 @@
 import { useState, useCallback } from 'react';
 import { Link } from 'react-router-dom';
-import { OrganizationProfile, useOrganization } from '@clerk/clerk-react';
+import { useOrganization } from '@clerk/clerk-react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { KeyRound, Plus, Trash2, Copy, Eye, EyeOff, CheckCircle2, AlertTriangle, Globe, UserPlus, Link2, Mail, GraduationCap } from 'lucide-react';
 import { useApi } from '@/hooks/useApi';
@@ -10,6 +10,7 @@ import { IntegrationsTab } from '@/components/settings/IntegrationsTab';
 import { NotificationPreferencesSection } from '@/components/settings/NotificationPreferencesSection';
 import { NotificationSummaryCard } from '@/components/settings/NotificationSummaryCard';
 import { OrgNotificationRolesSection } from '@/components/settings/OrgNotificationRolesSection';
+import { OrganizationAccessProfile } from '@/components/settings/OrganizationAccessProfile';
 import { createOnboardingTour } from '@/lib/onboarding';
 import { ApiError } from '@/lib/api';
 import type { ApiKey } from '@/lib/types';
@@ -80,7 +81,7 @@ export function Settings() {
         <h2 className="text-sm font-semibold text-primary uppercase tracking-wider mb-4">
           {t('settings.organization')}
         </h2>
-        <OrganizationProfile
+        <OrganizationAccessProfile
           appearance={{
             elements: {
               rootBox: 'w-full',

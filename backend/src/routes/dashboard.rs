@@ -295,7 +295,7 @@ pub async fn summary(
             auth.scoped_org_ids.clone()
         }
     } else {
-        match fetch_user_org_ids(&auth.user_id).await {
+        match fetch_user_org_ids(&pool, &auth.user_id).await {
             Ok(mut orgs) => {
                 if !orgs.contains(&active_org_id) && !active_org_id.is_empty() {
                     orgs.push(active_org_id.clone());

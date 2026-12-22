@@ -1,5 +1,5 @@
 use axum::{
-    extract::Query,
+    extract::{Query, State},
     http::HeaderMap,
     response::sse::{Event, KeepAlive, Sse},
     Extension,
@@ -57,6 +57,7 @@ pub struct EventStreamParams {
 pub async fn event_stream(
     Extension(auth): Extension<AuthUser>,
     Extension(tx): Extension<EventSender>,
+    State(pool): State<sqlx::PgPool>,
     headers: HeaderMap,
     Query(params): Query<EventStreamParams>,
 ) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
@@ -128,7 +129,9 @@ pub async fn event_stream(
         }
     });
 
-    Sse::new(stream).keep_alive(
+    Sse::new(crate::org_access::guard_stream(
+        pool, auth.responsible_user_id().to_string(), auth.org_id.into_iter().collect(), stream,
+    )).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
             .text("ping"),

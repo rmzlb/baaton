@@ -343,7 +343,7 @@ async fn require_automation(
         (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "Database error"})))
     })?;
     match row {
-        Some((org_id, project_id)) if issue_scope::entitled(auth, &org_id, project_id).await => Ok(org_id),
+        Some((org_id, project_id)) if issue_scope::entitled(pool, auth, &org_id, project_id).await => Ok(org_id),
         _ => Err((StatusCode::NOT_FOUND, Json(json!({"error": "Automation rule not found"})))),
     }
 }

@@ -120,7 +120,7 @@ pub async fn resolve(
     for t in targets(creator_owner.as_deref(), reporter, actor_owner) {
         // Someone who left the org must not receive its content. A failed
         // lookup skips the mail; routing may still carry the move in the recap.
-        match crate::routes::issues::fetch_user_org_ids(&t.user_id).await {
+        match crate::routes::issues::fetch_user_org_ids(pool, &t.user_id).await {
             Ok(ids) if ids.iter().any(|o| o == org_id) => {}
             Ok(_) => {
                 tracing::info!(user_id = %t.user_id, "review_mail.skip_not_member");

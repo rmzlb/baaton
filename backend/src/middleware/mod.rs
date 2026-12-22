@@ -633,7 +633,7 @@ pub async fn auth_middleware(mut req: Request, next: Next) -> Response {
 
         let mut effective_org_ids = key_row.scoped_org_ids.clone();
         if let Some(owner_user_id) = key_row.created_by.as_deref() {
-            match crate::routes::issues::fetch_user_org_ids(owner_user_id).await {
+            match crate::routes::issues::fetch_clerk_user_org_ids(owner_user_id).await {
                 Ok(owner_org_ids) if !owner_org_ids.is_empty() => {
                     if key_row.org_scope_mode == "all_dynamic" {
                         effective_org_ids = owner_org_ids;
@@ -651,6 +651,13 @@ pub async fn auth_middleware(mut req: Request, next: Next) -> Response {
                 Err(e) => {
                     tracing::warn!(api_key_id = %key_row.id, error = %e, "Failed to refresh owner org memberships for API key auth");
                 }
+            }
+        }
+
+        if let Some(owner) = key_row.created_by.as_deref() {
+            if let Err(e) = crate::org_access::retain_active_orgs(&pool, owner, &mut effective_org_ids).await {
+                tracing::error!(error = %e, "API key suspension lookup failed");
+                return (StatusCode::SERVICE_UNAVAILABLE, "Access check unavailable").into_response();
             }
         }
 
@@ -857,6 +864,22 @@ pub async fn auth_middleware(mut req: Request, next: Next) -> Response {
             claims.org_role.clone(),
         )
     };
+
+    if let Some(org_id) = org_id.as_deref() {
+        let Some(pool) = req.extensions().get::<PgPool>() else {
+            return (StatusCode::SERVICE_UNAVAILABLE, "Access check unavailable").into_response();
+        };
+        match crate::org_access::is_suspended(pool, &claims.sub, org_id).await {
+            Ok(false) => {}
+            Ok(true) => return (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({"error": {
+                "code": "ORG_ACCESS_SUSPENDED", "message": "Your access to this organization is suspended"
+            }}))).into_response(),
+            Err(e) => {
+                tracing::error!(error = %e, "Session suspension lookup failed");
+                return (StatusCode::SERVICE_UNAVAILABLE, "Access check unavailable").into_response();
+            }
+        }
+    }
 
     let mut display_name = {
         let first = claims.first_name.as_deref().unwrap_or("").trim();

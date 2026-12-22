@@ -278,6 +278,8 @@ export function Sidebar() {
                     'w-full justify-start px-1 py-1 rounded-lg hover:bg-surface-hover border-none text-sm',
                 },
               }}
+              organizationProfileMode="navigation"
+              organizationProfileUrl="/org"
               afterCreateOrganizationUrl="/dashboard"
               afterSelectOrganizationUrl="/dashboard"
             />

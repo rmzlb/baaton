@@ -7,10 +7,16 @@ use crate::middleware::AuthUser;
 use crate::models::ApiResponse;
 use super::admin::fetch_org_members;
 
+pub mod member_access;
+
+#[cfg(test)]
+mod suspension_tests;
+
 /// GET /orgs/{org_id}/members — list members of a specific org via Clerk API.
 /// The caller must belong to the requested org (verified via their JWT org memberships).
 pub async fn list_members(
     Extension(auth): Extension<AuthUser>,
+    State(pool): State<PgPool>,
     Path(org_id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     // Verify the caller belongs to the requested org. An API key has no Clerk
@@ -19,7 +25,7 @@ pub async fn list_members(
     let user_orgs = if auth.user_id.starts_with("apikey:") {
         auth.scoped_org_ids.clone()
     } else {
-        crate::routes::issues::fetch_user_org_ids(&auth.user_id)
+        crate::routes::issues::fetch_user_org_ids(&pool, &auth.user_id)
             .await
             .unwrap_or_default()
     };

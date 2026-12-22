@@ -274,8 +274,7 @@ fn recap_footer_states_each_projects_real_reason() {
 
 use std::sync::Mutex;
 
-/// Isolated schema on a disposable database: the real 078, 083 and 085
-/// migrations on a stub `issues` table. Nothing outside the schema is
+/// Isolated schema on a disposable database. Nothing outside the schema is
 /// touched; it is dropped at the end.
 struct TestDb {
     pool: PgPool,
@@ -302,7 +301,7 @@ impl TestDb {
             .connect_with(options.options([("search_path", schema.as_str())]))
             .await
             .unwrap();
-        sqlx::raw_sql("CREATE TABLE issues (id uuid PRIMARY KEY)")
+        sqlx::raw_sql("CREATE TABLE issues (id uuid PRIMARY KEY); CREATE TABLE organizations (id text PRIMARY KEY)")
             .execute(&pool)
             .await
             .unwrap();
@@ -322,6 +321,8 @@ impl TestDb {
         .execute(&pool)
         .await
         .unwrap();
+        sqlx::raw_sql(include_str!("../../migrations/086_org_member_suspensions.sql"))
+            .execute(&pool).await.unwrap();
         Self {
             pool,
             admin,
@@ -1034,6 +1035,7 @@ async fn unsubscribing_stops_queued_recaps_but_not_mentions_until_resubscribed()
         "Titre",
         Some("SqareX"),
         "ramzi@example.invalid",
+        "ramzi",
         &mention(),
     )
     .await

@@ -264,6 +264,8 @@ pub fn api_router(pool: PgPool, jwks: JwksKeys) -> Router {
             .layer(DefaultBodyLimit::max(20 * 1024 * 1024))) // 20MB to fit base64-encoded 10MB images
         // Org members
         .route("/orgs/{org_id}/members", get(orgs::list_members))
+        .route("/orgs/{org_id}/member-access", get(orgs::member_access::list))
+        .route("/orgs/{org_id}/member-access/{user_id}", patch(orgs::member_access::change))
         .route("/orgs/{org_id}/settings", patch(orgs::update_settings))
         .route(
             "/orgs/{org_id}/notification-roles",

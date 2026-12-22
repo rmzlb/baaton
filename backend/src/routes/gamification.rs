@@ -704,7 +704,7 @@ pub async fn get_dashboard(
 
     // ── Resolve ALL orgs via Clerk memberships ──
     let all_org_ids: Vec<String> = if !auth.user_id.starts_with("apikey:") {
-        match crate::routes::issues::fetch_user_org_ids(&auth.user_id).await {
+        match crate::routes::issues::fetch_user_org_ids(&pool, &auth.user_id).await {
             Ok(mut orgs) => {
                 if !orgs.contains(&org_id.to_string()) {
                     orgs.push(org_id.to_string());

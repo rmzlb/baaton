@@ -48,6 +48,7 @@ pub async fn queue_digest_event(
     issue_title: &str,
     project_name: Option<&str>,
     recipient_identity: &str,
+    recipient_user_id: &str,
     event: &DigestEvent,
 ) -> Result<(), sqlx::Error> {
     let event_json = serde_json::to_value(event).unwrap_or_default();
@@ -55,12 +56,13 @@ pub async fn queue_digest_event(
         r#"
         INSERT INTO pending_notifications
             (issue_id, issue_display_id, issue_title, project_name,
-             recipient_identity, events, fire_at)
-        VALUES ($1, $2, $3, $4, $5, jsonb_build_array($6::jsonb),
+             recipient_identity, recipient_user_id, events, fire_at)
+        VALUES ($1, $2, $3, $4, $5, $6, jsonb_build_array($7::jsonb),
                 NOW() + INTERVAL '2 minutes')
         ON CONFLICT (issue_id, recipient_identity) WHERE sent_at IS NULL
         DO UPDATE SET
-            events = pending_notifications.events || jsonb_build_array($6::jsonb)
+            recipient_user_id = EXCLUDED.recipient_user_id,
+            events = pending_notifications.events || jsonb_build_array($7::jsonb)
         "#,
     )
     .bind(issue_id)
@@ -68,6 +70,7 @@ pub async fn queue_digest_event(
     .bind(issue_title)
     .bind(project_name)
     .bind(recipient_identity)
+    .bind(recipient_user_id)
     .bind(event_json)
     .execute(pool)
     .await?;
@@ -84,6 +87,8 @@ struct PendingRow {
     issue_title: String,
     project_name: Option<String>,
     recipient_identity: String,
+    recipient_user_id: Option<String>,
+    org_id: Option<String>,
     events: serde_json::Value,
 }
 
@@ -108,11 +113,13 @@ pub async fn flush_digests(
     };
 
     let rows: Vec<PendingRow> = match sqlx::query_as(
-        r#"SELECT id, issue_id, issue_display_id, issue_title, project_name,
-                  recipient_identity, events
-           FROM pending_notifications
-           WHERE fire_at <= NOW() AND sent_at IS NULL
-           FOR UPDATE SKIP LOCKED
+        r#"SELECT n.id, n.issue_id, n.issue_display_id, n.issue_title, n.project_name,
+                  n.recipient_identity, n.recipient_user_id, p.org_id, n.events
+           FROM pending_notifications n
+           LEFT JOIN issues i ON i.id = n.issue_id
+           LEFT JOIN projects p ON p.id = i.project_id
+           WHERE n.fire_at <= NOW() AND n.sent_at IS NULL
+           FOR UPDATE OF n SKIP LOCKED
            LIMIT 50"#,
     )
     .fetch_all(&mut *tx)
@@ -140,7 +147,17 @@ pub async fn flush_digests(
             })
             .unwrap_or_default();
 
-        if !events.is_empty() {
+        let recipient_id = match &row.recipient_user_id {
+            Some(user_id) => Some(user_id.clone()),
+            None => tokio::time::timeout(std::time::Duration::from_secs(3),
+                crate::middleware::find_user_id_by_email(&row.recipient_identity)).await.ok().flatten(),
+        };
+        let can_receive = if let (Some(user_id), Some(org_id)) = (recipient_id, &row.org_id) {
+            matches!(sqlx::query_scalar::<_, bool>(
+                "SELECT NOT EXISTS (SELECT 1 FROM org_member_suspensions WHERE user_id = $1 AND org_id = $2)",
+            ).bind(user_id).bind(org_id).fetch_one(&mut *tx).await, Ok(true))
+        } else { false };
+        if can_receive && !events.is_empty() {
             let (subject, html) = crate::email_templates::digest_email_html(
                 &events,
                 &row.issue_display_id,

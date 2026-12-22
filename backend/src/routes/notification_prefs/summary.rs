@@ -300,7 +300,7 @@ pub async fn notification_summary(
     Extension(notifyd): Extension<Option<crate::notifyd::NotifydClient>>,
 ) -> Result<Json<ApiResponse<NotificationSummary>>, ApiErr> {
     let user_id = effective_user_id(&auth)?;
-    let org_ids = user_org_ids(&auth, &user_id).await?;
+    let org_ids = user_org_ids(&pool, &auth, &user_id).await?;
 
     let projects = sqlx::query_as::<_, ProjectRow>(
         "SELECT p.id AS project_id, p.name AS project_name, p.slug AS project_slug, \

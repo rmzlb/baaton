@@ -1043,11 +1043,9 @@ pub async fn stream_steps(
     State(pool): State<PgPool>,
     Path(session_id): Path<Uuid>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, Json<serde_json::Value>)> {
-    // Scope-checked read only; this handler streams steps and never files
-    // anything under an org, so the owning org is not needed past the check.
     let session = require_session(&pool, &auth, session_id).await?;
-
-    let pool = pool.clone();
+    let guard_pool = pool.clone();
+    let org_ids = vec![session.org_id.clone()];
     let sid = session_id;
 
     let stream = async_stream::stream! {
@@ -1103,7 +1101,9 @@ pub async fn stream_steps(
         }
     };
 
-    Ok(Sse::new(stream).keep_alive(
+    Ok(Sse::new(crate::org_access::guard_stream(
+        guard_pool, auth.responsible_user_id().to_string(), org_ids, stream,
+    )).keep_alive(
         axum::response::sse::KeepAlive::new()
             .interval(Duration::from_secs(15))
             .text("ping"),

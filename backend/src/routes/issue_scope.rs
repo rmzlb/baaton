@@ -109,14 +109,14 @@ pub fn is_admin_of(auth: &AuthUser, org_id: &str) -> bool {
 /// The Clerk lookup runs only when the synchronous rule refuses a human, and
 /// goes through the 5-minute membership cache of `fetch_user_org_ids`. A failed
 /// lookup refuses (fail closed).
-pub(crate) async fn entitled(auth: &AuthUser, org_id: &str, project_id: Uuid) -> bool {
+pub(crate) async fn entitled(pool: &PgPool, auth: &AuthUser, org_id: &str, project_id: Uuid) -> bool {
     if is_entitled(auth, org_id, project_id) {
         return true;
     }
     if !auth.is_human() {
         return false;
     }
-    match crate::routes::issues::fetch_user_org_ids(&auth.user_id).await {
+    match crate::routes::issues::fetch_user_org_ids(pool, &auth.user_id).await {
         Ok(member_org_ids) => is_entitled_as_member(auth, org_id, project_id, &member_org_ids),
         Err(e) => {
             tracing::warn!(error = %e, user_id = %auth.user_id, "membership lookup failed; cross-org access refused");
@@ -143,7 +143,7 @@ pub async fn resolve(
         return Ok(IssueAccess::NotFound);
     };
 
-    if entitled(auth, &org_id, project_id).await {
+    if entitled(pool, auth, &org_id, project_id).await {
         return Ok(IssueAccess::Allowed(IssueScope { org_id, project_id }));
     }
 
@@ -199,7 +199,7 @@ pub async fn require_project(
         })?;
 
     match org_id {
-        Some(org_id) if entitled(auth, &org_id, project_id).await => Ok(org_id),
+        Some(org_id) if entitled(pool, auth, &org_id, project_id).await => Ok(org_id),
         _ => Err((
             StatusCode::NOT_FOUND,
             Json(json!({"error": "Project not found"})),

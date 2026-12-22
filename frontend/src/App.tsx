@@ -1,11 +1,12 @@
 import { lazy, Suspense, useEffect, useRef } from 'react';
 import { Routes, Route, Navigate, Outlet } from 'react-router-dom';
-import { SignedIn, SignedOut, RedirectToSignIn, SignIn, SignUp, OrganizationProfile, useUser, useAuth } from '@clerk/clerk-react';
+import { SignedIn, SignedOut, RedirectToSignIn, SignIn, SignUp, useUser, useAuth } from '@clerk/clerk-react';
 import { useOrgGuard } from '@/hooks/useOrgGuard';
 import { useVersionCheck } from '@/hooks/useVersionCheck';
 import { AppLayout } from '@/components/layout/AppLayout';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { PageLoader } from '@/components/shared/PageLoader';
+import { OrganizationAccessProfile } from '@/components/settings/OrganizationAccessProfile';
 
 // Lazy-loaded page components (code splitting)
 const Landing = lazy(() => import('./pages/Landing'));
@@ -212,7 +213,7 @@ export function App() {
               path="/org/*"
               element={
                 <div className="flex min-h-screen items-center justify-center bg-neutral-950">
-                  <OrganizationProfile routing="path" path="/org" />
+                  <OrganizationAccessProfile routing="path" path="/org" />
                 </div>
               }
             />

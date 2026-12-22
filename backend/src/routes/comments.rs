@@ -267,6 +267,7 @@ pub async fn create(
             };
 
             let mentioned = mentioned_members(&pool, &mention_org, &comment_body, &commenter_id).await;
+            let mentioned = crate::org_access::active_recipients(&pool, &mention_org, mentioned).await;
             let comment_body = crate::novu::mentions_to_text(&comment_body);
             let preview = if comment_body.chars().count() > 120 {
                 crate::text::truncate_ascii_ellipsis(&comment_body, 120)
@@ -281,6 +282,7 @@ pub async fn create(
                 .cloned()
                 .collect();
 
+            let assignees = crate::org_access::active_recipients(&pool, &mention_org, assignees).await;
             if !assignees.is_empty() {
                 let subs: Vec<crate::novu::Subscriber> = assignees
                     .into_iter()
@@ -578,6 +580,7 @@ pub async fn create(
                     &title,
                     project_name.as_deref(),
                     &address,
+                    uid,
                     &crate::pending_notif::DigestEvent::Mention {
                         actor: comment_author.clone(),
                         body: comment_body.clone(),

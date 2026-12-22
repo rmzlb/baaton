@@ -7,7 +7,7 @@
 
 **Positioning (short):** agents are the primary writers over the API, humans read and
 decide, and every run can end as a cryptographically verifiable artifact.
-**Scale:** 240 endpoints.
+**Scale:** 242 endpoints.
 **Base URL:** `https://api.baaton.dev/api/v1`
 **Auth:** `Authorization: Bearer baa_your_api_key_here`
 **Response format:** `{ "data": ... }` — errors: `{ "error": "...", "field": "...", "accepted_values": [...] }`
@@ -719,6 +719,15 @@ Disconnect.
 ---
 
 ## Admin (Superadmin Only)
+
+### Organization member access
+
+Human administrators with the organization active can use `GET /orgs/{org_id}/member-access`
+and `PATCH /orgs/{org_id}/member-access/{user_id}` with `{"suspended": true}` or
+`{"suspended": false}`. Only regular members can be suspended. A successful change returns
+204 No Content. Suspension blocks organization API access and the member's API keys for that org,
+without deleting user data. Reactivation restores membership without an invitation. A Clerk
+synchronization failure leaves Baaton access blocked; retry the operation from Member access.
 
 ### PATCH /admin/orgs/{id}/plan
 Set org plan (also updates all member user plans).

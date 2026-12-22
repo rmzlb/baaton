@@ -564,7 +564,12 @@ pub async fn agent_chat(
     };
 
     // Move everything into the stream
-    let user_id = auth.user_id.clone();
+    let user_id = auth.user_id;
+    let responsible_user_id = auth.on_behalf_of.unwrap_or_else(|| user_id.clone());
+    let guard_pool = pool.clone();
+    let org_ids = vec![org_id.clone()];
+    let tool_user_id = responsible_user_id.clone();
+    let tool_org_ids = org_ids.clone();
     let message = body.message;
     // Cap history: keep only the last 40 turns (≈ 20 user+assistant pairs).
     // Manus principle: append-only context, but bound its length. This prevents
@@ -784,6 +789,9 @@ pub async fn agent_chat(
 
                     // Execute tool
                     let org_ids_compat = vec![org_id.clone()];
+                    if !crate::org_access::stream_access_active(&pool, &tool_user_id, &tool_org_ids).await {
+                        return;
+                    }
                     let exec_result = crate::routes::ai_tools::execute_tool(
                         &pool,
                         &org_ids_compat,
@@ -884,7 +892,9 @@ pub async fn agent_chat(
         })));
     };
 
-    Ok(Sse::new(stream).keep_alive(
+    Ok(Sse::new(crate::org_access::guard_stream(
+        guard_pool, responsible_user_id, org_ids, stream,
+    )).keep_alive(
         axum::response::sse::KeepAlive::new()
             .interval(Duration::from_secs(15))
             .text("ping"),

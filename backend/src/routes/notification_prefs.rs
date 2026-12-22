@@ -267,7 +267,7 @@ pub async fn list_subscriptions(
     State(pool): State<PgPool>,
 ) -> Result<Json<ApiResponse<Vec<ProjectSubscriptionView>>>, ApiErr> {
     let user_id = effective_user_id(&auth)?;
-    let org_ids = user_org_ids(&auth, &user_id).await?;
+    let org_ids = user_org_ids(&pool, &auth, &user_id).await?;
 
     let rows = sqlx::query_as::<_, SubscriptionRow>(&format!(
         "{SUBSCRIPTION_PROJECTION} WHERE p.org_id = ANY($2) AND (cardinality($3::uuid[]) = 0 OR p.id = ANY($3)) ORDER BY o.name, p.name"
@@ -291,7 +291,7 @@ pub async fn update_subscription(
     Json(body): Json<UpdateProjectSubscription>,
 ) -> Result<Json<ApiResponse<ProjectSubscriptionView>>, ApiErr> {
     let user_id = effective_user_id(&auth)?;
-    let org_ids = user_org_ids(&auth, &user_id).await?;
+    let org_ids = user_org_ids(&pool, &auth, &user_id).await?;
 
     if !auth.has_project_access(project_id) {
         return Err((StatusCode::NOT_FOUND, Json(json!({"error": "Project not found"}))));
@@ -430,13 +430,13 @@ pub async fn delete_subscription(
 /// For an API key, the owner's memberships are the right set, but a key may also
 /// carry its own org scoping; both are honoured, since a key must never reach
 /// further than the org it was scoped to.
-async fn user_org_ids(auth: &AuthUser, user_id: &str) -> Result<Vec<String>, ApiErr> {
+async fn user_org_ids(pool: &PgPool, auth: &AuthUser, user_id: &str) -> Result<Vec<String>, ApiErr> {
     if auth.actor_key_id.is_some() {
         return Ok(auth.scoped_org_ids.clone());
     }
     // A human JWT's scoped_org_ids mirrors only the active org. It must not
     // narrow the membership list on this cross-organization settings screen.
-    fetch_user_org_ids(user_id).await.map_err(|_| (
+    fetch_user_org_ids(pool, user_id).await.map_err(|_| (
         StatusCode::SERVICE_UNAVAILABLE,
         Json(json!({"error": "Could not load all organizations. Please retry."})),
     ))
@@ -716,7 +716,7 @@ pub async fn resolve_recipients(
     let owners: std::collections::HashSet<_> = recipients.iter().map(|r| r.user_id.clone()).collect();
     let mut authorized = std::collections::HashSet::new();
     for owner in owners {
-        if fetch_user_org_ids(&owner).await.is_ok_and(|ids| ids.contains(&org)) {
+        if fetch_user_org_ids(pool, &owner).await.is_ok_and(|ids| ids.contains(&org)) {
             authorized.insert(owner);
         }
     }
@@ -818,7 +818,7 @@ pub async fn add_creator_to_recipients(
     // Revalidate org membership before adding anyone.
     let mut authorized: Vec<String> = Vec::new();
     for user_id in &candidates {
-        if fetch_user_org_ids(user_id)
+        if fetch_user_org_ids(pool, user_id)
             .await
             .is_ok_and(|ids| ids.contains(&org_id))
         {

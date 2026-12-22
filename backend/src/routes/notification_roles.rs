@@ -188,8 +188,8 @@ fn role_keys(roles: &[NotificationRole]) -> Vec<String> {
 }
 
 /// Only members of the org can hold one of its roles: it routes its content.
-async fn require_org_member(user_id: &str, org_id: &str) -> Result<(), ApiErr> {
-    let member = crate::routes::issues::fetch_user_org_ids(user_id)
+async fn require_org_member(pool: &PgPool, user_id: &str, org_id: &str) -> Result<(), ApiErr> {
+    let member = crate::routes::issues::fetch_user_org_ids(pool, user_id)
         .await
         .is_ok_and(|ids| ids.iter().any(|id| id == org_id));
     if member {
@@ -242,10 +242,10 @@ fn org_roles_access(
     }
 }
 
-async fn check_org_access(auth: &AuthUser, org_id: &str, write: bool) -> Result<(), ApiErr> {
+async fn check_org_access(pool: &PgPool, auth: &AuthUser, org_id: &str, write: bool) -> Result<(), ApiErr> {
     let needs_lookup = !write && auth.is_human() && auth.org_id.as_deref() != Some(org_id);
     let member_org_ids = if needs_lookup {
-        crate::routes::issues::fetch_user_org_ids(&auth.user_id)
+        crate::routes::issues::fetch_user_org_ids(pool, &auth.user_id)
             .await
             .unwrap_or_default()
     } else {
@@ -293,7 +293,7 @@ pub async fn get_org_roles(
     State(pool): State<PgPool>,
     Path(org_id): Path<String>,
 ) -> Result<Json<ApiResponse<OrgRolesView>>, ApiErr> {
-    check_org_access(&auth, &org_id, false).await?;
+    check_org_access(&pool, &auth, &org_id, false).await?;
     Ok(Json(ApiResponse::new(org_view(&pool, &org_id).await?)))
 }
 
@@ -303,7 +303,7 @@ pub async fn update_org_roles(
     Path(org_id): Path<String>,
     Json(body): Json<UpdateRoles>,
 ) -> Result<Json<ApiResponse<OrgRolesView>>, ApiErr> {
-    check_org_access(&auth, &org_id, true).await?;
+    check_org_access(&pool, &auth, &org_id, true).await?;
     load_org_roles(&pool, &org_id).await?;
     let statuses: Vec<Value> =
         sqlx::query_scalar("SELECT statuses FROM projects WHERE org_id = $1")
@@ -357,7 +357,7 @@ pub async fn assign_org_role(
     Path((org_id, user_id)): Path<(String, String)>,
     Json(body): Json<AssignRole>,
 ) -> Result<Json<ApiResponse<OrgRolesView>>, ApiErr> {
-    check_org_access(&auth, &org_id, true).await?;
+    check_org_access(&pool, &auth, &org_id, true).await?;
     let roles = load_org_roles(&pool, &org_id).await?;
 
     let Some(role) = body
@@ -378,7 +378,7 @@ pub async fn assign_org_role(
             "Unknown role '{role}' for this organization"
         )));
     }
-    require_org_member(&user_id, &org_id).await?;
+    require_org_member(&pool, &user_id, &org_id).await?;
 
     sqlx::query(
         "INSERT INTO org_member_roles (org_id, user_id, role, assigned_by) VALUES ($1, $2, $3, $4) \
@@ -559,7 +559,7 @@ pub async fn assign_role(
             )));
         }
     }
-    require_org_member(&user_id, &org_id).await?;
+    require_org_member(&pool, &user_id, &org_id).await?;
 
     let assigned_by = crate::routes::comments::resolve_owner_identity(&pool, &auth.user_id).await;
     sqlx::query(

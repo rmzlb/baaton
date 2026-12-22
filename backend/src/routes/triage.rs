@@ -237,7 +237,7 @@ pub async fn list_untriaged(
             auth.scoped_org_ids.clone()
         }
     } else {
-        let mut org_ids = fetch_user_org_ids(&auth.user_id)
+        let mut org_ids = fetch_user_org_ids(&pool, &auth.user_id)
             .await
             .unwrap_or_else(|_| vec![current_org_id.to_string()]);
         if !org_ids.iter().any(|id| id == current_org_id) {
@@ -314,7 +314,7 @@ pub async fn batch_triage(
             auth.scoped_org_ids.clone()
         }
     } else {
-        let mut org_ids = fetch_user_org_ids(&auth.user_id)
+        let mut org_ids = fetch_user_org_ids(&pool, &auth.user_id)
             .await
             .unwrap_or_else(|_| vec![current_org_id.to_string()]);
         if !org_ids.iter().any(|id| id == current_org_id) {
@@ -413,7 +413,7 @@ pub async fn analyze(
             auth.scoped_org_ids.clone()
         }
     } else {
-        let mut org_ids = fetch_user_org_ids(&auth.user_id)
+        let mut org_ids = fetch_user_org_ids(&pool, &auth.user_id)
             .await
             .unwrap_or_else(|_| vec![current_org_id.to_string()]);
         if !org_ids.iter().any(|id| id == current_org_id) {

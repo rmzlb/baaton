@@ -662,10 +662,10 @@ fn validate_status_transition(
 /// Resolve all org IDs accessible to a user.
 /// For Clerk users: fetches memberships from Clerk API (all orgs).
 /// Fallback: current org + orgs discovered via activity data.
-async fn resolve_user_org_ids(_pool: &PgPool, current_org_id: &str, user_id: &str) -> Vec<String> {
+async fn resolve_user_org_ids(pool: &PgPool, current_org_id: &str, user_id: &str) -> Vec<String> {
     // For Clerk users, fetch all org memberships directly
     if !user_id.starts_with("apikey:") {
-        if let Ok(clerk_orgs) = fetch_user_org_ids(user_id).await {
+        if let Ok(clerk_orgs) = fetch_user_org_ids(pool, user_id).await {
             if !clerk_orgs.is_empty() {
                 let mut org_ids = clerk_orgs;
                 if !org_ids.contains(&current_org_id.to_string()) {
@@ -1509,6 +1509,7 @@ pub async fn create(
             .cloned()
             .collect();
 
+        let assignees = crate::org_access::active_recipients(&pool, &org_id, assignees).await;
         if !assignees.is_empty() {
             let novu = novu.clone();
             let actor_name = actor_name.clone();
@@ -1544,6 +1545,7 @@ pub async fn create(
                 .filter(|id| **id != auth.user_id)
                 .cloned()
                 .collect();
+            let assignees = crate::org_access::active_recipients(&pool, &org_id, assignees).await;
             if !assignees.is_empty() {
                 tokio::spawn(async move {
                     let subs: Vec<crate::novu::Subscriber> = assignees
@@ -2510,6 +2512,7 @@ pub async fn update(
                 .filter(|id| !existing.assignee_ids.contains(id) && **id != auth.user_id)
                 .cloned()
                 .collect();
+            let added = crate::org_access::active_recipients(&pool, &target_org_id, added).await;
             if !added.is_empty() {
                 let novu = novu.clone();
                 let actor_name = actor_name.clone();
@@ -2545,6 +2548,7 @@ pub async fn update(
                 .filter(|id| **id != auth.user_id)
                 .cloned()
                 .collect();
+            let assignees = crate::org_access::active_recipients(&pool, &target_org_id, assignees).await;
             if !assignees.is_empty() {
                 let novu = novu.clone();
                 let actor_name = actor_name.clone();
@@ -3292,7 +3296,7 @@ pub async fn search_global(
     }
 
     // Get all org IDs this user belongs to (API key → direct, Clerk user → API call)
-    let org_ids = resolve_user_org_ids_from_auth(&auth).await.map_err(|e| {
+    let org_ids = resolve_user_org_ids_from_auth(&pool, &auth).await.map_err(|e| {
         tracing::error!(error = %e, "Failed to fetch user org memberships");
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -3384,16 +3388,35 @@ pub async fn search_global(
 /// For API key users, returns the org_id from the auth middleware directly.
 /// For Clerk users, fetches memberships from Clerk API.
 pub async fn resolve_user_org_ids_from_auth(
+    pool: &PgPool,
     auth: &super::super::middleware::AuthUser,
 ) -> Result<Vec<String>, String> {
     if auth.user_id.starts_with("apikey:") {
         return Ok(auth.scoped_org_ids.clone());
     }
-    fetch_user_org_ids(&auth.user_id).await
+    fetch_user_org_ids(pool, &auth.user_id).await
 }
 
-/// Fetch all organization IDs that a user belongs to via Clerk API
-pub async fn fetch_user_org_ids(user_id: &str) -> Result<Vec<String>, String> {
+#[cfg(test)]
+pub(crate) async fn seed_test_clerk_orgs(user_id: &str, org_ids: Vec<String>) {
+    user_orgs_cache().write().await.insert(user_id.to_string(), CachedUserOrgs {
+        org_ids, fetched_at: Instant::now(),
+    });
+}
+
+pub(crate) async fn invalidate_user_org_ids(user_id: &str) {
+    user_orgs_cache().write().await.remove(user_id);
+}
+
+pub async fn fetch_user_org_ids(pool: &PgPool, user_id: &str) -> Result<Vec<String>, String> {
+    let mut ids = fetch_clerk_user_org_ids(user_id).await?;
+    crate::org_access::retain_active_orgs(pool, user_id, &mut ids)
+        .await.map_err(|e| format!("Suspension lookup failed: {e}"))?;
+    Ok(ids)
+}
+
+/// Fetch Clerk membership only. Use fetch_user_org_ids for authorization.
+pub(crate) async fn fetch_clerk_user_org_ids(user_id: &str) -> Result<Vec<String>, String> {
     // Check cache first — avoids Clerk API flakiness causing missing cross-org data
     {
         let cache = user_orgs_cache().read().await;

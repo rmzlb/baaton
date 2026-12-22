@@ -142,7 +142,7 @@ pub async fn list(
         let org_ids = if auth.user_id.starts_with("apikey:") {
             auth.scoped_org_ids.clone()
         } else {
-            match fetch_user_org_ids(&auth.user_id).await {
+            match fetch_user_org_ids(&pool, &auth.user_id).await {
                 Ok(ids) => ids,
                 Err(e) => {
                     tracing::warn!("fetch_user_org_ids failed in projects.list: {}", e);

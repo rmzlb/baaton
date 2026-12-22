@@ -135,7 +135,7 @@ async fn extract_mcp_auth(
     }
 
     // Clerk JWT path
-    validate_clerk_jwt(token, jwks).await
+    validate_clerk_jwt(token, pool, jwks).await
 }
 
 async fn validate_api_key(token: &str, pool: &PgPool) -> McpAuth {
@@ -178,8 +178,12 @@ async fn validate_api_key(token: &str, pool: &PgPool) -> McpAuth {
     // Refresh org IDs via Clerk
     let mut effective_orgs = row.scoped_org_ids.clone();
     if let Some(ref owner) = row.created_by {
-        if let Ok(owner_orgs) = crate::routes::issues::fetch_user_org_ids(owner).await {
+        if let Ok(owner_orgs) = crate::routes::issues::fetch_clerk_user_org_ids(owner).await {
             effective_orgs.retain(|id| owner_orgs.contains(id));
+        }
+        if let Err(e) = crate::org_access::retain_active_orgs(pool, owner, &mut effective_orgs).await {
+            tracing::error!(error = %e, "MCP API key suspension lookup failed");
+            return McpAuth::Invalid("Access check unavailable".into());
         }
     }
     if effective_orgs.is_empty() {
@@ -203,7 +207,7 @@ async fn validate_api_key(token: &str, pool: &PgPool) -> McpAuth {
     })
 }
 
-async fn validate_clerk_jwt(token: &str, jwks: &JwksKeys) -> McpAuth {
+async fn validate_clerk_jwt(token: &str, pool: &PgPool, jwks: &JwksKeys) -> McpAuth {
     use crate::middleware::ClerkClaims;
     use jsonwebtoken::{decode, decode_header, Algorithm, Validation};
 
@@ -275,6 +279,16 @@ async fn validate_clerk_jwt(token: &str, jwks: &JwksKeys) -> McpAuth {
     } else {
         (claims.org_id.clone(), claims.org_slug.clone(), claims.org_role.clone())
     };
+    if let Some(org_id) = org_id.as_deref() {
+        match crate::org_access::is_suspended(pool, &claims.sub, org_id).await {
+            Ok(false) => {}
+            Ok(true) => return McpAuth::Invalid("Organization access suspended".into()),
+            Err(e) => {
+                tracing::error!(error = %e, "MCP session suspension lookup failed");
+                return McpAuth::Invalid("Access check unavailable".into());
+            }
+        }
+    }
 
     let display_name = {
         let first = claims.first_name.as_deref().unwrap_or("").trim();

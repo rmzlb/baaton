@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+paths=(
+  backend/migrations/086_org_member_suspensions.sql
+  backend/src/org_access.rs
+  backend/src/middleware/mod.rs
+  backend/src/routes/issues.rs
+  backend/src/routes/mcp.rs
+  backend/src/routes/orgs
+  backend/src/routes/orgs.rs
+  scripts/git-hooks/pre-commit
+)
+if git diff --cached --quiet -- "${paths[@]}"; then
+  exit 0
+fi
+
+: "${DATABASE_URL_TEST:?Set DATABASE_URL_TEST to a disposable PostgreSQL database on loopback}"
+cd "$(git rev-parse --show-toplevel)/backend"
+output=$(cargo test --locked --bin baaton-api -- --ignored --exact \
+  routes::orgs::suspension_tests::suspension_is_enforced_by_reused_api_key) || {
+  printf '%s\n' "$output" >&2
+  exit 1
+}
+printf '%s\n' "$output"
+if ! grep -Fxq 'running 1 test' <<< "$output"; then
+  echo 'Expected one PostgreSQL suspension regression test' >&2
+  exit 1
+fi
