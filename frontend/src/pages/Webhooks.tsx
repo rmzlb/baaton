@@ -14,6 +14,7 @@ const EVENT_TYPES = [
   { type: 'issue.deleted', description: 'An issue is permanently deleted', category: 'Issues' },
   { type: 'status.changed', description: 'An issue status changes (e.g. backlog → in_progress)', category: 'Issues' },
   { type: 'comment.created', description: 'A new comment is added to an issue', category: 'Comments' },
+  { type: 'comment.updated', description: 'A comment is edited', category: 'Comments' },
   { type: 'comment.deleted', description: 'A comment is removed from an issue', category: 'Comments' },
 ];
 

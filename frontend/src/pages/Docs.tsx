@@ -749,6 +749,7 @@ curl -X POST https://api.baaton.dev/api/v1/webhooks \\
                       <tr><td className="px-3 py-2 border-b border-border font-mono text-xs">issue.deleted</td><td className="px-3 py-2 border-b border-border">Issue permanently deleted</td></tr>
                       <tr><td className="px-3 py-2 border-b border-border font-mono text-xs">status.changed</td><td className="px-3 py-2 border-b border-border">Issue status transition</td></tr>
                       <tr><td className="px-3 py-2 border-b border-border font-mono text-xs">comment.created</td><td className="px-3 py-2 border-b border-border">Comment added</td></tr>
+                      <tr><td className="px-3 py-2 border-b border-border font-mono text-xs">comment.updated</td><td className="px-3 py-2 border-b border-border">Comment edited</td></tr>
                       <tr><td className="px-3 py-2 font-mono text-xs">comment.deleted</td><td className="px-3 py-2">Comment removed</td></tr>
                     </tbody>
                   </table>
