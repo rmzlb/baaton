@@ -1779,7 +1779,7 @@ fn strip_list_marker(line: &str) -> &str {
             && (bytes[idx] == b'.' || bytes[idx] == b')')
             && bytes[idx + 1] == b' '
         {
-            s[idx + 2..].trim()
+            s.get(idx + 2..).map(str::trim).unwrap_or(s)
         } else {
             s
         }
@@ -1854,8 +1854,8 @@ fn parse_string_list(v: Option<&Value>, max_items: usize) -> Vec<String> {
             let mut rest = lines[0].as_str();
             let mut next_num = 2usize;
             while let Some(idx) = rest.find(&format!(" {}. ", next_num)) {
-                split_items.push(rest[..idx].trim().to_string());
-                rest = rest[idx + 1..].trim();
+                split_items.push(rest.get(..idx).unwrap_or_default().trim().to_string());
+                rest = rest.get(idx + 1..).unwrap_or_default().trim();
                 next_num += 1;
             }
             if !rest.is_empty() {
@@ -1953,8 +1953,8 @@ pub fn normalize_propose_issue_args(args: &mut Value, fallback_original_request:
             let mut rest = lines[0].as_str();
             let mut next_num = 2usize;
             while let Some(idx) = rest.find(&format!(" {}. ", next_num)) {
-                split_items.push(rest[..idx].trim().to_string());
-                rest = rest[idx + 1..].trim();
+                split_items.push(rest.get(..idx).unwrap_or_default().trim().to_string());
+                rest = rest.get(idx + 1..).unwrap_or_default().trim();
                 next_num += 1;
             }
             if !rest.is_empty() {
