@@ -280,6 +280,22 @@ fn retry_delay_seconds(attempt: i32) -> i64 {
 
 // ─── Dispatcher (with delivery log + retry) ─────────
 
+/// Announce an attachment stored inline (a data URI, often close to 1 MB)
+/// without its content: receivers refuse such bodies, and every delivery
+/// record would keep a copy. Name, type and size stay; `GET /issues/{id}`
+/// has the file.
+fn drop_inline_files(payload: &mut serde_json::Value) {
+    let Some(files) = payload.get_mut("attachments").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    for file in files.iter_mut().filter_map(|f| f.as_object_mut()) {
+        let inline = file.get("url").and_then(|v| v.as_str()).is_some_and(|url| url.starts_with("data:"));
+        if inline {
+            file.remove("url");
+        }
+    }
+}
+
 /// Dispatch an event to all enabled webhooks for the org.
 /// Creates delivery records for each webhook for retry tracking.
 ///
@@ -291,8 +307,9 @@ pub async fn dispatch_event(
     org_id: String,
     project_id: Option<Uuid>,
     event_type: &str,
-    payload: serde_json::Value,
+    mut payload: serde_json::Value,
 ) {
+    drop_inline_files(&mut payload);
     let event_type = event_type.to_string();
     tokio::spawn(async move {
         let hooks = sqlx::query_as::<_, (Uuid, String, String)>(
