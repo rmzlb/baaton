@@ -21,9 +21,12 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::collections::HashMap;
+use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::middleware::{fetch_jwks_keys, AuthUser, JwksKeys};
+use crate::routes::mcp_attachments::{self as attach, StoredFile};
+use crate::s3::S3State;
 
 // ── Embedded skill ───────────────────────────────────────────────────────────
 
@@ -339,6 +342,7 @@ fn auth_required_tool_result() -> Value {
 pub async fn handle_mcp(
     State(pool): State<PgPool>,
     Extension(jwks): Extension<JwksKeys>,
+    Extension(s3): Extension<Option<Arc<S3State>>>,
     headers: HeaderMap,
     body: Json<McpRequest>,
 ) -> Response {
@@ -370,7 +374,7 @@ pub async fn handle_mcp(
         }
     }
 
-    let result = dispatch_method(req, auth, &pool).await;
+    let result = dispatch_method(req, auth, &pool, s3.as_deref()).await;
 
     match result {
         Ok(resp) => (StatusCode::OK, [("content-type", "application/json")], Json(resp)).into_response(),
@@ -387,6 +391,7 @@ async fn dispatch_method(
     req: McpRequest,
     auth: McpAuth,
     pool: &PgPool,
+    s3: Option<&S3State>,
 ) -> Result<McpResponse, String> {
     let id = req.id.clone();
     let params = req.params.clone().unwrap_or(json!({}));
@@ -403,7 +408,7 @@ async fn dispatch_method(
                     return Ok(McpResponse::ok(id, auth_required_tool_result()));
                 }
             };
-            Ok(McpResponse::ok(id, handle_tools_call(params, &auth_user, pool).await))
+            Ok(McpResponse::ok(id, handle_tools_call(params, &auth_user, pool, s3).await))
         }
         "skills/list" => Ok(McpResponse::ok(id, handle_skills_list())),
         "skills/get" => Ok(McpResponse::ok(id, handle_skills_get(params))),
@@ -428,7 +433,7 @@ fn handle_initialize(_params: Value) -> Value {
                 "io.modelcontextprotocol/skills": {}
             }
         },
-        "instructions": "Use list_projects first to find the org's projects, then list_issues or search to find relevant tickets. Call get_profile to identify the current user. Always use create_issue for new work, update_issue to change status/priority, and post_tldr after completing work."
+        "instructions": "Use list_projects first to find the org's projects, then list_issues or search to find relevant tickets. Call get_profile to identify the current user. Always use create_issue for new work, update_issue to change status/priority, and post_tldr after completing work. Both create_issue and update_issue attach files of any type: `files` for files of the conversation, `attachments` for a public link, base64 bytes or the text of a text file (HTML, Markdown, CSV). ![caption](attachment:1) in the description shows the first file there."
     })
 }
 
@@ -532,29 +537,33 @@ fn tools_list() -> Vec<Value> {
         json!({
             "name": "create_issue",
             "title": "Create issue",
-            "description": "Create a new issue in a Baaton project. Use list_projects first to get the project_id.",
+            "description": "Create a new issue in a Baaton project, with its attached files (screenshots, mockups, documents, any type). Use list_projects first to get the project_id.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "project_id": {"type": "string", "description": "Project UUID"},
                     "title": {"type": "string", "description": "Issue title"},
-                    "description": {"type": "string", "description": "Issue description (Markdown)"},
+                    "description": {"type": "string", "description": "Issue description (Markdown). ![caption](attachment:1) shows the first attached file at that place."},
                     "priority": {"type": "string", "enum": ["urgent", "high", "medium", "low"]},
                     "status": {"type": "string", "description": "Initial status key (defaults to first project status)"},
                     "issue_type": {"type": "string", "enum": ["bug", "feature", "improvement", "question"]},
-                    "assignee_ids": {"type": "array", "items": {"type": "string"}}
+                    "assignee_ids": {"type": "array", "items": {"type": "string"}},
+                    "files": attach::files_schema(),
+                    "attachments": attach::attachments_schema(),
+                    "embed_in_description": attach::embed_schema()
                 },
                 "required": ["project_id", "title"],
                 "additionalProperties": false
             },
             "outputSchema": {"type": "object"},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
-            "securitySchemes": [{"type": "oauth2", "scopes": ["user:org:read"]}]
+            "securitySchemes": [{"type": "oauth2", "scopes": ["user:org:read"]}],
+            "_meta": {"openai/fileParams": ["files"]}
         }),
         json!({
             "name": "update_issue",
             "title": "Update issue",
-            "description": "Update an issue's status, priority, title, description, or assignees. Use get_issue first to confirm the current state.",
+            "description": "Update an issue's status, priority, title, description, or assignees, or attach files to it (added to its existing attachments). Use get_issue first to confirm the current state.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -562,15 +571,19 @@ fn tools_list() -> Vec<Value> {
                     "status": {"type": "string", "description": "New status key"},
                     "priority": {"type": "string", "enum": ["urgent", "high", "medium", "low"]},
                     "title": {"type": "string"},
-                    "description": {"type": "string"},
-                    "assignee_ids": {"type": "array", "items": {"type": "string"}}
+                    "description": {"type": "string", "description": "New description (Markdown), replacing the current one. ![caption](attachment:1) shows the first attached file at that place."},
+                    "assignee_ids": {"type": "array", "items": {"type": "string"}},
+                    "files": attach::files_schema(),
+                    "attachments": attach::attachments_schema(),
+                    "embed_in_description": attach::embed_schema()
                 },
                 "required": ["id"],
                 "additionalProperties": false
             },
             "outputSchema": {"type": "object"},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
-            "securitySchemes": [{"type": "oauth2", "scopes": ["user:org:read"]}]
+            "securitySchemes": [{"type": "oauth2", "scopes": ["user:org:read"]}],
+            "_meta": {"openai/fileParams": ["files"]}
         }),
         json!({
             "name": "add_comment",
@@ -613,7 +626,12 @@ fn tools_list() -> Vec<Value> {
 
 // ── Tool call dispatcher ──────────────────────────────────────────────────────
 
-async fn handle_tools_call(params: Value, auth: &AuthUser, pool: &PgPool) -> Value {
+async fn handle_tools_call(
+    params: Value,
+    auth: &AuthUser,
+    pool: &PgPool,
+    s3: Option<&S3State>,
+) -> Value {
     let name = match params.get("name").and_then(|v| v.as_str()) {
         Some(n) => n.to_string(),
         None => return tool_error("Missing tool name"),
@@ -641,8 +659,8 @@ async fn handle_tools_call(params: Value, auth: &AuthUser, pool: &PgPool) -> Val
         "list_issues" => tool_list_issues(auth, pool, &args).await,
         "search_issues" => tool_search_issues(auth, pool, &args).await,
         "get_issue" => tool_get_issue(auth, pool, &args).await,
-        "create_issue" => tool_create_issue(auth, pool, &args).await,
-        "update_issue" => tool_update_issue(auth, pool, &args).await,
+        "create_issue" => tool_create_issue(auth, pool, s3, &args).await,
+        "update_issue" => tool_update_issue(auth, pool, s3, &args).await,
         "add_comment" => tool_add_comment(auth, pool, &args).await,
         "post_tldr" => tool_post_tldr(auth, pool, &args).await,
         unknown => return tool_error(format!("Unknown tool: {}", unknown)),
@@ -879,6 +897,7 @@ async fn tool_get_issue(auth: &AuthUser, pool: &PgPool, args: &Value) -> Result<
         priority: Option<String>,
         assignee_ids: Vec<String>,
         created_by_name: Option<String>,
+        attachments: Option<Value>,
         created_at: chrono::DateTime<chrono::Utc>,
         updated_at: chrono::DateTime<chrono::Utc>,
     }
@@ -887,7 +906,7 @@ async fn tool_get_issue(auth: &AuthUser, pool: &PgPool, args: &Value) -> Result<
         sqlx::query_as::<_, IssueRow>(
             "SELECT i.id, i.project_id, p.org_id, i.display_id, i.title,
                     i.description, i.status, i.priority, i.assignee_ids,
-                    i.created_by_name, i.created_at, i.updated_at
+                    i.created_by_name, i.attachments, i.created_at, i.updated_at
              FROM issues i JOIN projects p ON p.id = i.project_id
              WHERE i.id = $1 AND p.org_id = ANY($2)",
         )
@@ -900,7 +919,7 @@ async fn tool_get_issue(auth: &AuthUser, pool: &PgPool, args: &Value) -> Result<
         sqlx::query_as::<_, IssueRow>(
             "SELECT i.id, i.project_id, p.org_id, i.display_id, i.title,
                     i.description, i.status, i.priority, i.assignee_ids,
-                    i.created_by_name, i.created_at, i.updated_at
+                    i.created_by_name, i.attachments, i.created_at, i.updated_at
              FROM issues i JOIN projects p ON p.id = i.project_id
              WHERE i.display_id = $1 AND p.org_id = ANY($2)",
         )
@@ -942,6 +961,7 @@ async fn tool_get_issue(auth: &AuthUser, pool: &PgPool, args: &Value) -> Result<
         "priority": issue.priority,
         "assignee_ids": issue.assignee_ids,
         "created_by_name": issue.created_by_name,
+        "attachments": issue.attachments.unwrap_or_else(|| json!([])),
         "created_at": issue.created_at,
         "updated_at": issue.updated_at,
         "recent_comments": comments
@@ -950,7 +970,12 @@ async fn tool_get_issue(auth: &AuthUser, pool: &PgPool, args: &Value) -> Result<
 
 // ── create_issue ──────────────────────────────────────────────────────────────
 
-async fn tool_create_issue(auth: &AuthUser, pool: &PgPool, args: &Value) -> Result<Value, String> {
+async fn tool_create_issue(
+    auth: &AuthUser,
+    pool: &PgPool,
+    s3: Option<&S3State>,
+    args: &Value,
+) -> Result<Value, String> {
     let project_id = args.get("project_id")
         .and_then(|v| v.as_str())
         .and_then(|s| s.parse::<Uuid>().ok())
@@ -992,6 +1017,23 @@ async fn tool_create_issue(auth: &AuthUser, pool: &PgPool, args: &Value) -> Resu
         .get("description")
         .and_then(|v| v.as_str())
         .map(crate::routes::issues::sanitize_description);
+
+    // Files first: a bad item or a description naming a missing file fails
+    // the call before the issue exists.
+    let files = attach::read_files(args).await?;
+    let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+    if let Some(d) = &description {
+        attach::check_placeholders(d, &names)?;
+    }
+    let embed = args.get("embed_in_description").and_then(Value::as_bool).unwrap_or(false);
+    let stored = attach::store_files(s3, &org_id, files).await?;
+    let description = if stored.is_empty() {
+        description
+    } else {
+        attach::place_in_description(description.as_deref(), &stored, embed)
+    };
+    let attachments_json = Value::Array(stored.iter().map(StoredFile::attachment_json).collect());
+
     let priority = args.get("priority").and_then(|v| v.as_str()).unwrap_or("medium");
     let issue_type = args.get("issue_type").and_then(|v| v.as_str()).unwrap_or("feature");
     let assignee_ids: Vec<String> = args.get("assignee_ids")
@@ -1046,7 +1088,7 @@ async fn tool_create_issue(auth: &AuthUser, pool: &PgPool, args: &Value) -> Resu
             assignee_ids, tags, category, attachments, position, source,
             created_by_id, created_by_name
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '{}', '{}', '[]', $9, $10, $11, $12)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '{}', '{}', $13, $9, $10, $11, $12)
          RETURNING id, display_id",
     )
     .bind(project_id)
@@ -1061,6 +1103,7 @@ async fn tool_create_issue(auth: &AuthUser, pool: &PgPool, args: &Value) -> Resu
     .bind("api")
     .bind(&creator_id)
     .bind(&creator_name)
+    .bind(&attachments_json)
     .fetch_one(pool)
     .await
     .map_err(|e| format!("DB error creating issue: {}", e))?;
@@ -1071,13 +1114,19 @@ async fn tool_create_issue(auth: &AuthUser, pool: &PgPool, args: &Value) -> Resu
         "title": title,
         "status": initial_status,
         "priority": priority,
-        "project_id": project_id
+        "project_id": project_id,
+        "attachments": attachments_json
     }))
 }
 
 // ── update_issue ──────────────────────────────────────────────────────────────
 
-async fn tool_update_issue(auth: &AuthUser, pool: &PgPool, args: &Value) -> Result<Value, String> {
+async fn tool_update_issue(
+    auth: &AuthUser,
+    pool: &PgPool,
+    s3: Option<&S3State>,
+    args: &Value,
+) -> Result<Value, String> {
     let id = args.get("id")
         .and_then(|v| v.as_str())
         .and_then(|s| s.parse::<Uuid>().ok())
@@ -1087,9 +1136,9 @@ async fn tool_update_issue(auth: &AuthUser, pool: &PgPool, args: &Value) -> Resu
 
     // Check access
     #[derive(sqlx::FromRow)]
-    struct IssueCheck { project_id: Uuid, display_id: String }
+    struct IssueCheck { project_id: Uuid, display_id: String, org_id: String }
     let check = sqlx::query_as::<_, IssueCheck>(
-        "SELECT i.project_id, i.display_id FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = $1 AND p.org_id = ANY($2)",
+        "SELECT i.project_id, i.display_id, p.org_id FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = $1 AND p.org_id = ANY($2)",
     )
     .bind(id)
     .bind(org_ids)
@@ -1118,16 +1167,32 @@ async fn tool_update_issue(auth: &AuthUser, pool: &PgPool, args: &Value) -> Resu
         sets.push("title".to_string());
         fields.insert("title", json!(v));
     }
-    if let Some(v) = args.get("description").and_then(|v| v.as_str()) {
-        sets.push("description".to_string());
-        fields.insert(
-            "description",
-            json!(crate::routes::issues::sanitize_description(v)),
-        );
-    }
+    let description = args
+        .get("description")
+        .and_then(|v| v.as_str())
+        .map(crate::routes::issues::sanitize_description);
 
-    if sets.is_empty() {
+    // Files first: a bad item or a description naming a missing file fails
+    // the call before anything changes.
+    let files = attach::read_files(args).await?;
+    let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+    if let Some(d) = &description {
+        attach::check_placeholders(d, &names)?;
+    }
+    if sets.is_empty() && description.is_none() && files.is_empty() {
         return Err("No fields to update".into());
+    }
+    let embed = args.get("embed_in_description").and_then(Value::as_bool).unwrap_or(false);
+    let stored = attach::store_files(s3, &check.org_id, files).await?;
+
+    if let Some(d) = description {
+        let d = if stored.is_empty() {
+            d
+        } else {
+            attach::place_in_description(Some(&d), &stored, embed).unwrap_or_default()
+        };
+        sets.push("description".to_string());
+        fields.insert("description", json!(d));
     }
 
     // Apply updates one field at a time for simplicity
@@ -1162,10 +1227,41 @@ async fn tool_update_issue(auth: &AuthUser, pool: &PgPool, args: &Value) -> Resu
         }
     }
 
+    if !stored.is_empty() {
+        // Appended in SQL, so a concurrent edit of the list is never lost.
+        let added = Value::Array(stored.iter().map(StoredFile::attachment_json).collect());
+        sqlx::query(
+            "UPDATE issues SET attachments = COALESCE(attachments, '[]'::jsonb) || $1::jsonb, updated_at = now() WHERE id = $2",
+        )
+        .bind(&added)
+        .bind(id)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("DB error: {}", e))?;
+        sets.push("attachments".to_string());
+
+        let kept_description = !sets.iter().any(|f| f == "description");
+        let block = (embed && kept_description)
+            .then(|| attach::unplaced_block(&stored, &vec![false; stored.len()]))
+            .flatten();
+        if let Some(block) = block {
+            sqlx::query(
+                "UPDATE issues SET description = CASE WHEN COALESCE(description, '') = '' THEN $1 ELSE description || E'\\n\\n' || $1 END, updated_at = now() WHERE id = $2",
+            )
+            .bind(&block)
+            .bind(id)
+            .execute(pool)
+            .await
+            .map_err(|e| format!("DB error: {}", e))?;
+            sets.push("description".to_string());
+        }
+    }
+
     Ok(json!({
         "id": id,
         "display_id": check.display_id,
         "updated": sets,
+        "attachments_added": stored.iter().map(StoredFile::attachment_json).collect::<Vec<_>>(),
         "ok": true
     }))
 }

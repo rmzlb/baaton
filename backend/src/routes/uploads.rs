@@ -20,7 +20,7 @@ use crate::models::ApiResponse;
 use crate::s3::S3State;
 
 /// Max decoded file size: 10MB (covers compressed images + documents).
-const MAX_DECODED_BYTES: usize = 10 * 1024 * 1024;
+pub(crate) const MAX_DECODED_BYTES: usize = 10 * 1024 * 1024;
 
 /// Allowed MIME types — images + common documents. Attachments are stored in
 /// S3 and served via presigned URLs / downloaded, never executed by the
@@ -158,9 +158,6 @@ pub async fn upload(
         ));
     }
 
-    let ext = ext_for(&content_type, body.filename.as_deref());
-
-    let id = Uuid::new_v4();
     // Key layout: `{org_id}/{uuid}.{ext}` — useful for per-tenant audit & purge.
     // Falls back to `u-{user_id}` if the user has no org context (rare).
     let scope = auth
@@ -168,56 +165,28 @@ pub async fn upload(
         .as_deref()
         .map(|s| s.to_string())
         .unwrap_or_else(|| format!("u-{}", auth.user_id));
-    let key = format!("{}/{}.{}", scope, id, ext);
-    let size = bytes.len();
 
-    // Force download for active document types (`text/html`) so an uploaded
-    // mockup or snippet can never execute inline in a browser tab.
-    let disposition = if content_type == "text/html" {
-        let safe_name: String = body
-            .filename
-            .as_deref()
-            .unwrap_or("attachment.html")
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-            .take(100)
-            .collect();
-        let name = if safe_name.is_empty() {
-            format!("{}.html", id)
-        } else {
-            safe_name
-        };
-        Some(format!("attachment; filename=\"{}\"", name))
-    } else {
-        None
-    };
-
-    s3.put_object(&key, bytes, &content_type, disposition.as_deref())
+    let stored = store_bytes(&s3, &scope, bytes, &content_type, body.filename.as_deref())
         .await
         .map_err(|e| {
-            tracing::error!(key = %key, error = %e, "uploads.s3_put.failed");
+            tracing::error!(scope = %scope, error = %e, "uploads.s3_put.failed");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({"error": "Storage failed"})),
             )
         })?;
 
-    let presigned = s3.presign_get(&key).await.map_err(|e| {
-        tracing::error!(key = %key, error = %e, "uploads.presign.failed");
+    let presigned = s3.presign_get(&stored.key).await.map_err(|e| {
+        tracing::error!(key = %stored.key, error = %e, "uploads.presign.failed");
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": "Could not sign URL"})),
         )
     })?;
 
-    let marker = crate::s3::build_marker(&key);
-    let display_name = body
-        .filename
-        .unwrap_or_else(|| format!("{}.{}", id, ext));
-
     tracing::info!(
-        key = %key,
-        size = size,
+        key = %stored.key,
+        size = stored.size,
         content_type = %content_type,
         org = ?auth.org_id,
         "uploads.create.success"
@@ -225,8 +194,108 @@ pub async fn upload(
 
     Ok(Json(ApiResponse::new(UploadResponse {
         url: presigned,
-        marker,
-        filename: display_name,
-        size,
+        marker: stored.marker,
+        filename: stored.filename,
+        size: stored.size,
     })))
+}
+
+/// An object `store_bytes` put in the uploads bucket.
+pub(crate) struct StoredUpload {
+    pub key: String,
+    /// `s3://baaton-uploads/<key>`: what markdown and `issues.attachments` persist.
+    pub marker: String,
+    /// The caller's file name, else `<uuid>.<ext>`.
+    pub filename: String,
+    pub size: usize,
+}
+
+/// Types a browser may render inline from a presigned URL. Every other type
+/// (HTML, SVG, scripts, archives, whatever an agent sends) is stored with
+/// `Content-Disposition: attachment`, so it downloads instead of running in a tab.
+const INLINE_SAFE: &[&str] = &[
+    "image/webp",
+    "image/jpeg",
+    "image/png",
+    "image/gif",
+    "application/pdf",
+    "text/plain",
+    "text/csv",
+    "text/markdown",
+    "application/json",
+];
+
+/// Store `bytes` under `{scope}/{uuid}.{ext}` and return the durable marker.
+/// `scope` is the owning org (per-tenant audit and purge). Callers validate
+/// the content type and size; this only decides how the object is served.
+pub(crate) async fn store_bytes(
+    s3: &S3State,
+    scope: &str,
+    bytes: Vec<u8>,
+    content_type: &str,
+    filename: Option<&str>,
+) -> anyhow::Result<StoredUpload> {
+    let ext = ext_for(content_type, filename);
+    let id = Uuid::new_v4();
+    let key = format!("{}/{}.{}", scope, id, ext);
+    let size = bytes.len();
+    let fallback_name = format!("{}.{}", id, ext);
+
+    let disposition = (!INLINE_SAFE.contains(&content_type)).then(|| {
+        let safe_name: String = filename
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            .take(100)
+            .collect();
+        let name = if safe_name.trim_matches('.').is_empty() {
+            fallback_name.clone()
+        } else {
+            safe_name
+        };
+        format!("attachment; filename=\"{}\"", name)
+    });
+
+    s3.put_object(&key, bytes, content_type, disposition.as_deref())
+        .await?;
+
+    Ok(StoredUpload {
+        marker: crate::s3::build_marker(&key),
+        key,
+        filename: filename.map(str::to_string).unwrap_or(fallback_name),
+        size,
+    })
+}
+
+/// MIME type for a file name's extension, for files an agent sends without one.
+pub(crate) fn mime_from_name(name: &str) -> Option<&'static str> {
+    let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "txt" | "log" => "text/plain",
+        "csv" => "text/csv",
+        "md" | "markdown" => "text/markdown",
+        "html" | "htm" => "text/html",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "yaml" | "yml" => "application/yaml",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "zip" => "application/zip",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        _ => return None,
+    })
 }

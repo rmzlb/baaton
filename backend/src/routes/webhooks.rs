@@ -109,7 +109,7 @@ fn generate_webhook_secret() -> String {
     format!("whsec_{}", hex::encode(bytes))
 }
 
-fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
+pub(crate) fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             let octets = v4.octets();

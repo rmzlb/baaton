@@ -31,6 +31,7 @@ mod novu;
 mod pending_notif;
 mod permissions;
 mod receipts;
+mod remote_file;
 mod review_mail;
 mod routes;
 mod s3;
