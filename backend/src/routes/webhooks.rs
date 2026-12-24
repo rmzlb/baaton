@@ -26,6 +26,7 @@ pub const VALID_EVENT_TYPES: &[&str] = &[
     "issue.unarchived",
     // Comments
     "comment.created",
+    "comment.updated",
     "comment.deleted",
     // Status
     "status.changed",

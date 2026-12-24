@@ -94,7 +94,7 @@ curl -s -X PATCH "$BASE/issues/{id}" -H "Authorization: Bearer $BAATON_API_KEY" 
 | priority | urgent, high, medium, low |
 | issue_type | bug, feature, improvement, question |
 | tests_status | passed, failed, skipped, none |
-| webhook events | issue.created, issue.updated, issue.deleted, status.changed, comment.created, comment.deleted |
+| webhook events | issue.created, issue.updated, issue.deleted, status.changed, comment.created, comment.updated, comment.deleted |
 
 ## Best Practices
 
