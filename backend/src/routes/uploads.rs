@@ -22,32 +22,23 @@ use crate::s3::S3State;
 /// Max decoded file size: 10MB (covers compressed images + documents).
 pub(crate) const MAX_DECODED_BYTES: usize = 10 * 1024 * 1024;
 
-/// Allowed MIME types — images + common documents. Attachments are stored in
-/// S3 and served via presigned URLs / downloaded, never executed by the
-/// browser, so the doc set mirrors what the issue drawer accepts.
-const ALLOWED_MIME: &[&str] = &[
-    // Images
-    "image/webp",
-    "image/jpeg",
-    "image/png",
-    "image/gif",
-    // Documents
-    "application/pdf",
-    "text/plain",
-    "text/csv",
-    "text/markdown",
-    "text/html",
-    "application/json",
-    "application/msword",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    "application/vnd.ms-excel",
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    "application/vnd.ms-powerpoint",
-    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-    "application/zip",
-];
+/// `type/subtype` in lower case without parameters, or `None` if malformed.
+/// Any well-formed type is stored: `store_bytes` serves every type a browser
+/// could run (HTML, SVG, scripts…) as a download.
+pub(crate) fn normalize_mime(raw: &str) -> Option<String> {
+    let mime = raw.split(';').next().unwrap_or(raw).trim().to_ascii_lowercase();
+    let token = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "!#$&^_.+-".contains(c))
+    };
+    match mime.split_once('/') {
+        Some((kind, sub)) if token(kind) && token(sub) => Some(mime),
+        _ => None,
+    }
+}
 
-/// Map an allowed MIME type to a file extension for the S3 key. Falls back to
+/// Map a MIME type to a file extension for the S3 key. Falls back to
 /// the original filename's extension (sanitized) and finally `bin`.
 fn ext_for(content_type: &str, filename: Option<&str>) -> String {
     match content_type {
@@ -87,7 +78,7 @@ pub struct UploadRequest {
     pub data: String,
     /// Optional original filename (used for display/logs only).
     pub filename: Option<String>,
-    /// MIME type — must be in `ALLOWED_MIME`.
+    /// MIME type (`type/subtype`), any type.
     pub content_type: String,
 }
 
@@ -104,7 +95,7 @@ pub struct UploadResponse {
 
 /// `POST /api/v1/uploads`
 ///
-/// Accepts a base64-encoded image, uploads to S3, returns a presigned URL.
+/// Accepts a base64-encoded file of any type, uploads to S3, returns a presigned URL.
 pub async fn upload(
     Extension(auth): Extension<AuthUser>,
     Extension(s3): Extension<Option<Arc<S3State>>>,
@@ -115,16 +106,10 @@ pub async fn upload(
         Json(json!({"error": "Uploads disabled (S3 not configured)"})),
     ))?;
 
-    let content_type = body.content_type.trim().to_lowercase();
-    if !ALLOWED_MIME.contains(&content_type.as_str()) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": "Unsupported content_type",
-                "allowed": ALLOWED_MIME,
-            })),
-        ));
-    }
+    let content_type = normalize_mime(&body.content_type).ok_or((
+        StatusCode::BAD_REQUEST,
+        Json(json!({"error": "content_type must be a MIME type such as image/png"})),
+    ))?;
 
     let raw_b64 = match body.data.split_once("base64,") {
         Some((_, b64)) => b64,

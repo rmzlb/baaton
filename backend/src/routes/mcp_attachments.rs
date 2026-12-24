@@ -19,7 +19,7 @@ use base64::{engine::general_purpose, Engine as _};
 use regex::Regex;
 use serde_json::{json, Value};
 
-use crate::routes::uploads::{self, MAX_DECODED_BYTES};
+use crate::routes::uploads::{self, normalize_mime, MAX_DECODED_BYTES};
 use crate::s3::S3State;
 
 pub const MAX_FILES: usize = 10;
@@ -340,20 +340,6 @@ fn decode_base64(raw: &str) -> Result<(Option<String>, Vec<u8>), String> {
     .find_map(|engine| engine.decode(&compact).ok())
     .map(|bytes| (mime, bytes))
     .ok_or_else(|| "content_base64 is not valid base64".to_string())
-}
-
-/// `type/subtype` in lower case without parameters, or `None` if malformed.
-fn normalize_mime(raw: &str) -> Option<String> {
-    let mime = raw.split(';').next().unwrap_or(raw).trim().to_ascii_lowercase();
-    let token = |s: &str| {
-        !s.is_empty()
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || "!#$&^_.+-".contains(c))
-    };
-    match mime.split_once('/') {
-        Some((kind, sub)) if token(kind) && token(sub) => Some(mime),
-        _ => None,
-    }
 }
 
 /// The last path component, without control characters, 120 chars at most.
