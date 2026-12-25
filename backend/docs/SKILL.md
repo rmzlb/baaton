@@ -1,13 +1,6 @@
 ---
-name: baaton-pm
-description: >
-  Manage project issues on Baaton (baaton.dev), an API-first project management board for AI agents.
-  Use when: creating/updating/listing/closing issues or tickets, checking project status,
-  triaging backlog, moving issues between statuses, posting work summaries (TLDRs),
-  managing webhooks, automations, milestones, sprints, labels, templates, or referencing ticket IDs.
-  Trigger words: ticket, issue, backlog, sprint, baaton, triage, close ticket,
-  create ticket, update status, assign, prioritize, TLDR, webhook, milestone, automation, label.
-  NOT for: billing management, user authentication, or admin operations.
+name: "baaton-pm"
+description: "Manage project issues on Baaton (baaton.dev), an API-first project management board for AI agents. Use when: creating/updating/listing/closing issues or tickets, attaching files (screenshots, mockups, HTML) to them, checking project status, triaging backlog, moving issues between statuses, posting work summaries (TLDRs), managing webhooks, automations, milestones, sprints, labels, templates, or referencing ticket IDs. Trigger words: ticket, issue, backlog, sprint, baaton, triage, close ticket, create ticket, update status, assign, prioritize, TLDR, webhook, milestone, automation, label, attachment. NOT for: billing management, user authentication, or admin operations."
 ---
 
 # Baaton Project Management
@@ -182,8 +175,19 @@ curl -s "$BAATON_URL/issues?filter=%7B%22priority%22%3A%7B%22in%22%3A%5B%22urgen
 
 ## Attaching Files & Screenshots
 
-JSON only. `multipart/form-data` returns `415` everywhere in this API. Two steps,
-both required:
+**Over MCP**, `create_issue` and `update_issue` attach files in the same call, any
+type, 10 files and 10 MB each (30 MB in all); `update_issue` adds them to the
+files already there:
+
+- `files`: files of the conversation (uploads, file library); ChatGPT fills them in.
+- `attachments`: each item is a public https `url`, bytes (`content_base64` with
+  `file_name`), or the `text` of a text file as is (HTML, Markdown, CSV, JSON, SVG).
+- `![caption](attachment:1)` in `description` shows file 1 there (`files` are
+  numbered before `attachments`); `embed_in_description: true` shows the others at
+  its end, images inline and other files as links.
+
+**Over REST**, JSON only: `multipart/form-data` returns `415` everywhere in this API.
+Two steps, both required:
 
 ```bash
 # 1. Upload the bytes — returns a durable marker
@@ -205,8 +209,9 @@ Rules that save a debugging round-trip:
 2. **Persist `marker`, not `url`.** `/uploads` returns both; `url` is presigned and
    expires. Markers are re-signed into fresh URLs on every read. A stored expired
    URL looks to users like the file was deleted.
-3. **Allowed types:** png, jpeg, webp, gif, pdf, txt, csv, md, json, doc(x),
-   xls(x), ppt(x), zip. 10MB decoded max.
+3. **Any type**, named by its MIME type (`"content_type": "text/html"`). 10MB
+   decoded max. PNG, JPEG, WebP, GIF, PDF, text, CSV, Markdown and JSON open in
+   the browser; every other type (HTML, SVG, archives) downloads instead.
 4. **Attachments are listed, not rendered.** To show an image in the body, embed
    the marker as Markdown: `![shot](s3://baaton-uploads/<key>)` in `description`
    or a comment. For inline-only images, skip step 2 entirely.

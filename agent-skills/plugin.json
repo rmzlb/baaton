@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "baaton",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Baaton for coding agents: read tickets, move them through statuses, post comments and TLDRs on baaton.dev — via API key or OAuth.",
   "author": { "name": "Baaton", "url": "https://baaton.dev" },
   "homepage": "https://baaton.dev",
@@ -16,7 +16,7 @@
         "longDescription": "Work from your Baaton board without leaving Codex or ChatGPT: find the ticket to pick up, move it to In Progress, comment while you work, post a TLDR of what changed and hand it over for review. Connects via OAuth — no manual key setup. Also accepts a Baaton API key (BAATON_API_KEY) for CLI/dev use.",
         "developerName": "Baaton",
         "category": "Productivity",
-        "capabilities": ["Read issues", "Create issues", "Update status", "Add comments", "Post TLDRs", "Search"],
+        "capabilities": ["Read issues", "Create issues", "Attach files", "Update status", "Add comments", "Post TLDRs", "Search"],
         "websiteURL": "https://baaton.dev",
         "supportURL": "https://baaton.dev",
         "privacyPolicyURL": "https://baaton.dev/privacy",

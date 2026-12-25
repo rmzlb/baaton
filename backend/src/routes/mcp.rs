@@ -18,7 +18,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -26,17 +26,8 @@ use uuid::Uuid;
 
 use crate::middleware::{fetch_jwks_keys, AuthUser, JwksKeys};
 use crate::routes::mcp_attachments::{self as attach, StoredFile};
+use crate::routes::mcp_skills;
 use crate::s3::S3State;
-
-// ── Embedded skill ───────────────────────────────────────────────────────────
-
-const SKILL_MD: &str =
-    include_str!("../mcp_skill.md");
-
-fn skill_md_digest() -> String {
-    let hash = Sha256::digest(SKILL_MD.as_bytes());
-    format!("sha256:{:x}", hash)
-}
 
 // ── MCP resource URL ─────────────────────────────────────────────────────────
 
@@ -410,9 +401,9 @@ async fn dispatch_method(
             };
             Ok(McpResponse::ok(id, handle_tools_call(params, &auth_user, pool, s3).await))
         }
-        "skills/list" => Ok(McpResponse::ok(id, handle_skills_list())),
-        "skills/get" => Ok(McpResponse::ok(id, handle_skills_get(params))),
-        "resources/read" => Ok(McpResponse::ok(id, handle_resources_read(params))),
+        "skills/list" => Ok(McpResponse::ok(id, mcp_skills::list())),
+        "skills/get" => Ok(skill_answer(id, mcp_skills::get(&params))),
+        "resources/read" => Ok(skill_answer(id, mcp_skills::read(&params))),
         other => Ok(McpResponse::err(id, -32601, format!("Method not found: {}", other))),
     }
 }
@@ -1377,60 +1368,12 @@ async fn tool_post_tldr(auth: &AuthUser, pool: &PgPool, args: &Value) -> Result<
     Ok(json!({"id": tldr.id, "issue_id": issue_id, "ok": true}))
 }
 
-// ── Skills (MCP skills extension) ────────────────────────────────────────────
+// ── Skills (MCP skills extension, see mcp_skills) ──────────────────────────────
 
-fn handle_skills_list() -> Value {
-    let digest = skill_md_digest();
-    json!({
-        "skills": [{
-            "uri": "skill://baaton/baaton-pm/SKILL.md",
-            "frontmatter": {
-                "name": "baaton-pm",
-                "description": "Manage project issues on Baaton (baaton.dev), an API-first project management board for AI agents."
-            },
-            "resources": [{
-                "uri": "skill://baaton/baaton-pm/SKILL.md",
-                "digest": digest
-            }]
-        }],
-        "nextCursor": null
-    })
-}
-
-fn handle_skills_get(params: Value) -> Value {
-    let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
-    if uri == "skill://baaton/baaton-pm/SKILL.md" {
-        let digest = skill_md_digest();
-        json!({
-            "skill": {
-                "uri": "skill://baaton/baaton-pm/SKILL.md",
-                "frontmatter": {
-                    "name": "baaton-pm",
-                    "description": "Manage project issues on Baaton (baaton.dev), an API-first project management board for AI agents."
-                },
-                "resources": [{
-                    "uri": "skill://baaton/baaton-pm/SKILL.md",
-                    "digest": digest
-                }]
-            }
-        })
-    } else {
-        json!({"error": "Skill not found"})
-    }
-}
-
-fn handle_resources_read(params: Value) -> Value {
-    let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
-    if uri == "skill://baaton/baaton-pm/SKILL.md" {
-        json!({
-            "contents": [{
-                "uri": "skill://baaton/baaton-pm/SKILL.md",
-                "mimeType": "text/markdown",
-                "text": SKILL_MD
-            }]
-        })
-    } else {
-        json!({"error": format!("Resource not found: {}", uri)})
+fn skill_answer(id: Option<Value>, result: Result<Value, (i32, String)>) -> McpResponse {
+    match result {
+        Ok(result) => McpResponse::ok(id, result),
+        Err((code, message)) => McpResponse::err(id, code, message),
     }
 }
 

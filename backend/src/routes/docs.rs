@@ -10,7 +10,7 @@ pub async fn agent_skill() -> (StatusCode, HeaderMap, String) {
     (StatusCode::OK, headers, SKILL_MD.to_string())
 }
 
-const SKILL_MD: &str = include_str!("../../docs/SKILL.md");
+pub(crate) const SKILL_MD: &str = include_str!("../../docs/SKILL.md");
 
 #[allow(dead_code)]
 const _OLD_SKILL_MD: &str = r##"---
