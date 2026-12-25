@@ -22,6 +22,27 @@ if ! git diff --cached --quiet -- "${attachment_paths[@]}"; then
   fi
 fi
 
+# MCP skill: what a host checks before loading it (manifest, frontmatter,
+# cache fields, unknown URIs) and the plugin's copy. Pure unit tests, no database.
+skill_paths=(
+  agent-skills/skills/baaton-pm/SKILL.md
+  backend/docs/SKILL.md
+  backend/src/routes/mcp_skills.rs
+  scripts/git-hooks/pre-commit
+)
+if ! git diff --cached --quiet -- "${skill_paths[@]}"; then
+  skill_output=$(cd "$(git rev-parse --show-toplevel)/backend" && cargo test --locked --bin baaton-api -- \
+    routes::mcp_skills::) || {
+    printf '%s\n' "$skill_output" >&2
+    exit 1
+  }
+  printf '%s\n' "$skill_output"
+  if ! grep -Fxq 'running 4 tests' <<< "$skill_output"; then
+    echo 'Expected the 4 MCP skill tests' >&2
+    exit 1
+  fi
+fi
+
 paths=(
   backend/migrations/086_org_member_suspensions.sql
   backend/src/org_access.rs

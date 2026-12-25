@@ -1,13 +1,6 @@
 ---
-name: baaton-pm
-description: >
-  Manage project issues on Baaton (baaton.dev), an API-first project management board for AI agents.
-  Use when: creating/updating/listing/closing issues or tickets, checking project status,
-  triaging backlog, moving issues between statuses, posting work summaries (TLDRs),
-  managing webhooks, automations, milestones, sprints, labels, templates, or referencing ticket IDs.
-  Trigger words: ticket, issue, backlog, sprint, baaton, triage, close ticket,
-  create ticket, update status, assign, prioritize, TLDR, webhook, milestone, automation, label.
-  NOT for: billing management, user authentication, or admin operations.
+name: "baaton-pm"
+description: "Manage project issues on Baaton (baaton.dev), an API-first project management board for AI agents. Use when: creating/updating/listing/closing issues or tickets, checking project status, triaging backlog, moving issues between statuses, posting work summaries (TLDRs), managing webhooks, automations, milestones, sprints, labels, templates, or referencing ticket IDs. Trigger words: ticket, issue, backlog, sprint, baaton, triage, close ticket, create ticket, update status, assign, prioritize, TLDR, webhook, milestone, automation, label. NOT for: billing management, user authentication, or admin operations."
 ---
 
 # Baaton Project Management

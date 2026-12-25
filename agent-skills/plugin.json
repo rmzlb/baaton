@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "baaton",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Baaton for coding agents: read tickets, move them through statuses, post comments and TLDRs on baaton.dev — via API key or OAuth.",
   "author": { "name": "Baaton", "url": "https://baaton.dev" },
   "homepage": "https://baaton.dev",

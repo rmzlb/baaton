@@ -37,6 +37,7 @@ pub mod email_intake;
 pub mod attachments;
 pub mod uploads;
 pub mod mcp_attachments;
+pub mod mcp_skills;
 pub mod agent_config;
 pub mod agent_sessions;
 pub mod og;
